@@ -1,0 +1,106 @@
+# OmaTeX
+
+An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), written in Rust.
+
+- **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
+- **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template.
+- **Project view**: file tree, a Vim editor and a live PDF preview with SyncTeX in both directions.
+- **History in git**: every project is a git repository. Changes are committed automatically every minute (you can change this), plus snapshots before risky operations. You can browse diffs, restore a version or download any version.
+- **Follows Omarchy live**: colours from the current theme (made with Lumon in mind), the Omarchy monospace font, text size and corner rounding. Switching themes restyles the open window immediately.
+
+## Install
+
+You need Rust, git, poppler and TeX Live with `latexmk`. On Omarchy:
+
+```bash
+sudo pacman -S --needed rust git poppler texlive-bin texlive-binextra texlive-latexrecommended texlive-latexextra texlive-fontsrecommended
+```
+
+Then build and install for your user. This writes `~/.local/bin/omatex`, a launcher entry and an icon, and needs no root:
+
+```bash
+./install.sh
+```
+
+OmaTeX then appears in the Omarchy app launcher. `./install.sh --uninstall` removes those three files and leaves your projects alone.
+
+Command line:
+
+```
+omatex                 open the project list
+omatex <project>       open a project by name or id
+omatex --list          print all projects
+```
+
+## Working in a project
+
+| | |
+|---|---|
+| Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or the **Recompile** button. The ▾ menu has a clean rebuild, stop, and the main-document setting. |
+| Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project, through `latexmk` (bibtex/biber are handled for you). |
+| Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
+| PDF → code | Double-click in the PDF. |
+| Code → PDF | **Show in PDF**. |
+| PDF zoom | `Ctrl+scroll`, or **Fit** / **-** / **+**. |
+| Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
+| History | **History** lists every version by day. Select one to see its diff, then **Restore** it or **Download** it as a zip. A restore never loses anything: the current state is committed first. |
+| Download | Project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
+
+Everything is saved automatically (700 ms after the last edit) and committed when you leave a project or close the window.
+
+## Vim
+
+The editor uses its own Vim engine. It supports:
+
+- **Modes:** normal, insert, replace, visual, visual-line and command-line, with counts, registers (`"a`–`"z`, `"0`, `"+`, `"_`) and the `.` repeat.
+- **Motions:** `h j k l`, `w W b B e E ge`, `0 ^ $`, `gg G`, `f F t T ; ,`, `%`, `{ }`, `H M L`, `gj gk`, `/ ? n N * #`, and marks (`m`, `'`, `` ` ``).
+- **Operators:** `d c y > < g~ gu gU`, combined with any motion or text object.
+- **Text objects:** `iw aw iW aW`, quotes, brackets (`ib ab iB aB i[ a[`…), and two for LaTeX: `i$ a$` (inline math) and `ie ae` (the enclosing `\begin…\end` environment).
+  - Bracket objects also reach forward on the current line, so `ci{` on `\section{Old}` changes the title.
+- **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V gv`.
+- **Scrolling:** `Ctrl-d/u/f/b/e/y`, `zz zt zb`.
+- **Quitting:** `ZZ ZQ`.
+- **Insert mode:** autoindent, plus `Ctrl-w`, `Ctrl-u`, `Ctrl-t` and `Ctrl-d`.
+- **Ex commands:**
+  - Ranges: `%`, `.`, `$`, numbers and `'<,'>`.
+  - `:w`, `:q`, `:wq`, `:x`. Quitting goes back to the project list.
+  - `:e file` opens or creates a file.
+  - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
+  - `:make` compiles.
+  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls` (each with a `no…` form) and `sw=N`.
+- **Clipboard:**
+  - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
+  - `Ctrl+Shift+V` pastes.
+  - `Ctrl+C` in visual mode copies.
+
+## Home screen keys
+
+`j`/`k` move, `Enter`/`o` open, `/` searches, `n` creates a new project. Right-click a project for every action (rename, tags, copy, save as template, downloads, open folder, archive, trash).
+
+## Where things live
+
+```
+~/.local/share/omatex/projects/<id>/project.toml   name, tags, archived/trashed, engine, main file
+~/.local/share/omatex/projects/<id>/files/         your sources: a normal git repository
+~/.local/share/omatex/projects/<id>/build/         latexmk output (PDF, logs, SyncTeX)
+~/.local/share/omatex/templates/<id>/              your templates
+~/.config/omatex/config.toml                       settings
+```
+
+`OMATEX_HOME=/some/dir` keeps projects, settings and downloads inside that folder instead. This is useful for trying things out.
+
+Because the `files/` folders are plain git repositories, you can also use `git log`, `lazygit` or a remote on them yourself. If git has no identity configured, commits use your login name (`$USER@localhost`) without changing your git config.
+
+## Omarchy integration
+
+- **Colours:** read from `~/.local/state/omarchy/current/theme/colors.toml` and refreshed whenever the theme changes. The PDF can optionally be tinted with the theme colours (Settings).
+- **Font:** the Omarchy monospace font (`omarchy font set …`), with its text size taken from `omarchy display text size`.
+- **Window shape:** square corners when Hyprland rounding is 0.
+- **Window class:** `omatex`, for Hyprland window rules.
+
+## Development
+
+```bash
+cargo test            # unit + integration tests (compiles real LaTeX when latexmk is installed)
+cargo run -- --list
+```

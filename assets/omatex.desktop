@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=OmaTeX
+GenericName=LaTeX Editor
+Comment=Offline LaTeX projects with Vim keys, live PDF and git history
+Exec=omatex
+Icon=omatex
+Terminal=false
+Categories=Office;Publishing;
+Keywords=latex;tex;overleaf;pdf;vim;
+StartupWMClass=omatex

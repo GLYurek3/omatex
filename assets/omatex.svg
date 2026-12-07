@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- A page with a folded corner and a TeX-style "T" over two text lines. -->
+  <rect x="4" y="4" width="120" height="120" fill="#16242d"/>
+  <path d="M34 18 H78 L96 36 V110 H34 Z" fill="none" stroke="#8bc9eb" stroke-width="5" stroke-linejoin="miter"/>
+  <path d="M78 18 V36 H96" fill="none" stroke="#8bc9eb" stroke-width="5"/>
+  <path d="M46 50 H84 M65 50 V82" fill="none" stroke="#f2fcff" stroke-width="7" stroke-linecap="square"/>
+  <path d="M46 94 H84" fill="none" stroke="#4d86b0" stroke-width="5"/>
+</svg>

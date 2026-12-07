@@ -1,0 +1,2232 @@
+//! The project view: file tree | editor | PDF (or history), like Overleaf.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant, SystemTime};
+
+use eframe::egui::{self, Color32, RichText, TextureHandle};
+
+use crate::app::{JobMsg, Shared, ToastKind};
+use crate::compile::{self, CompileResult, Level, StopHandle};
+use crate::config::{Engine, Settings};
+use crate::editor::buffer::{Buffer, Pos};
+use crate::editor::view::EditorView;
+use crate::editor::vim::{Effect, Mode, Vim};
+use crate::git::{self, Commit};
+use crate::pdf::{PdfAction, PdfViewer, Tint};
+use crate::project::Project;
+use crate::theme::Colors;
+use crate::util;
+
+pub enum WsAction {
+    None,
+    Home,
+    Open(String),
+}
+
+#[derive(Clone)]
+struct Node {
+    name: String,
+    rel: PathBuf,
+    is_dir: bool,
+    children: Vec<Node>,
+}
+
+enum Doc {
+    Text {
+        buf: Buffer,
+        cursor: Pos,
+        mtime: Option<SystemTime>,
+        eol: bool,
+    },
+    Image {
+        tex: TextureHandle,
+        size: [usize; 2],
+    },
+    Binary {
+        bytes: u64,
+    },
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum RightPane {
+    Pdf,
+    History,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum GitOp {
+    Auto,
+    Manual,
+    Restore,
+}
+
+enum Modal {
+    NewEntry {
+        dir: PathBuf,
+        name: String,
+        folder: bool,
+    },
+    Rename {
+        rel: PathBuf,
+        name: String,
+    },
+    Delete {
+        rel: PathBuf,
+    },
+    Commit {
+        message: String,
+    },
+    Restore {
+        hash: String,
+        short: String,
+        when: String,
+    },
+    RenameProject {
+        name: String,
+    },
+    SaveTemplate {
+        name: String,
+        desc: String,
+    },
+}
+
+#[derive(Default)]
+struct History {
+    commits: Vec<Commit>,
+    loading: Option<Receiver<Result<Vec<Commit>, String>>>,
+    selected: Option<String>,
+    patch: Option<(String, String)>,
+    patch_rx: Option<Receiver<(String, Result<String, String>)>>,
+    error: Option<String>,
+}
+
+pub struct Workspace {
+    pub project: Project,
+    files: PathBuf,
+    tree: Vec<Node>,
+    tree_at: Instant,
+    expanded: HashSet<PathBuf>,
+    selected_dir: PathBuf,
+    docs: HashMap<PathBuf, Doc>,
+    current: Option<PathBuf>,
+    vim: Vim,
+    view: EditorView,
+    pdf: PdfViewer,
+    compile_rx: Option<Receiver<CompileResult>>,
+    compile_stop: StopHandle,
+    compile_started: Instant,
+    compile_queued: bool,
+    last_result: Option<CompileResult>,
+    show_log: bool,
+    raw_log: bool,
+    git_rx: Option<Receiver<(GitOp, Result<Option<String>, String>)>>,
+    last_commit_try: Instant,
+    last_commit: Option<(SystemTime, String)>,
+    right: RightPane,
+    history: History,
+    modal: Option<Modal>,
+    last_edit: Option<Instant>,
+    compile_due: Option<Instant>,
+    file_check_at: Instant,
+    closed: bool,
+    upload_rx: Option<Receiver<Vec<PathBuf>>>,
+    has_zenity: bool,
+}
+
+fn scan(dir: &Path, rel: &Path) -> Vec<Node> {
+    let mut out = Vec::new();
+    let Ok(rd) = std::fs::read_dir(dir.join(rel)) else {
+        return out;
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name == ".git"
+            || name.starts_with(".omatex-tmp")
+            || (name.starts_with('.') && name.contains(".omatex-tmp-"))
+        {
+            continue;
+        }
+        let r = rel.join(&name);
+        let is_dir = e.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let children = if is_dir { scan(dir, &r) } else { Vec::new() };
+        out.push(Node {
+            name,
+            rel: r,
+            is_dir,
+            children,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    out
+}
+
+fn all_files(nodes: &[Node], out: &mut Vec<PathBuf>) {
+    for n in nodes {
+        if n.is_dir {
+            all_files(&n.children, out);
+        } else {
+            out.push(n.rel.clone());
+        }
+    }
+}
+
+fn file_icon(name: &str, is_dir: bool, open: bool) -> &'static str {
+    if is_dir {
+        return if open { "🗁" } else { "🗀" };
+    }
+    let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "tex" | "ltx" | "sty" | "cls" => "📝",
+        "bib" | "bst" => "📚",
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "eps" => "🖼",
+        "pdf" => "📕",
+        _ => "🗋",
+    }
+}
+
+fn mtime(p: &Path) -> Option<SystemTime> {
+    std::fs::metadata(p).and_then(|m| m.modified()).ok()
+}
+
+impl Workspace {
+    pub fn open(
+        ctx: &egui::Context,
+        project: Project,
+        settings: &Settings,
+        colors: &Colors,
+    ) -> Result<Self, String> {
+        let files = project.files_dir();
+        if !files.is_dir() {
+            return Err(format!(
+                "The project folder is missing: {}",
+                files.display()
+            ));
+        }
+        if !git::is_repo(&files) {
+            git::init(&files)?;
+            let _ = git::commit_all(&files, "Start version history");
+        }
+        let tree = scan(&files, Path::new(""));
+        let mut ws = Self {
+            files: files.clone(),
+            tree,
+            tree_at: Instant::now(),
+            expanded: HashSet::new(),
+            selected_dir: PathBuf::new(),
+            docs: HashMap::new(),
+            current: None,
+            vim: Vim::new(),
+            view: EditorView::new(egui::Id::unique(("editor", &project.id))),
+            pdf: PdfViewer::new(ctx),
+            compile_rx: None,
+            compile_stop: StopHandle::default(),
+            compile_started: Instant::now(),
+            compile_queued: false,
+            last_result: None,
+            show_log: false,
+            raw_log: false,
+            git_rx: None,
+            last_commit_try: Instant::now(),
+            last_commit: None,
+            right: RightPane::Pdf,
+            history: History::default(),
+            modal: None,
+            last_edit: None,
+            compile_due: None,
+            file_check_at: Instant::now(),
+            closed: false,
+            upload_rx: None,
+            has_zenity: Path::new("/usr/bin/zenity").exists(),
+            project,
+        };
+        ws.apply_settings(settings, colors);
+        // Expand the folders of the main file.
+        let main = PathBuf::from(&ws.project.meta.main_file);
+        let mut anc = main.parent();
+        while let Some(a) = anc.filter(|a| !a.as_os_str().is_empty()) {
+            ws.expanded.insert(a.to_path_buf());
+            anc = a.parent();
+        }
+        let first = if ws.files.join(&main).is_file() {
+            Some(main)
+        } else {
+            let mut v = Vec::new();
+            all_files(&ws.tree, &mut v);
+            v.into_iter()
+                .find(|p| p.extension().is_some_and(|e| e == "tex"))
+        };
+        if let Some(f) = first {
+            ws.open_file(ctx, &f, None);
+        }
+        let pdf = ws.project.pdf_path();
+        if pdf.exists() {
+            ws.pdf.load(&pdf);
+        }
+        ws.refresh_last_commit();
+        ws.start_compile();
+        Ok(ws)
+    }
+
+    fn apply_settings(&mut self, s: &Settings, c: &Colors) {
+        self.vim.opts.relative_number = s.relative_number;
+        self.vim.opts.wrap = s.wrap;
+        self.vim.opts.shiftwidth = s.shiftwidth;
+        self.vim.opts.unnamedplus = s.clipboard_unnamedplus;
+        self.pdf.set_tint(s.pdf_theme_colors.then_some(Tint {
+            paper: c.bg,
+            ink: c.fg,
+        }));
+    }
+
+    pub fn on_settings_changed(&mut self, s: &Settings, c: &Colors) {
+        self.apply_settings(s, c);
+    }
+
+    pub fn on_theme_changed(&mut self, s: &Settings, c: &Colors) {
+        self.pdf.set_tint(s.pdf_theme_colors.then_some(Tint {
+            paper: c.bg,
+            ink: c.fg,
+        }));
+    }
+
+    fn refresh_last_commit(&mut self) {
+        if let Ok(log) = git::log(&self.files, 1)
+            && let Some(c) = log.first()
+        {
+            let t = SystemTime::UNIX_EPOCH + Duration::from_secs(c.time.max(0) as u64);
+            self.last_commit = Some((t, c.short.clone()));
+        }
+    }
+
+    // ------------------------------------------------------------------ files
+
+    fn current_text(&mut self) -> Option<(&mut Buffer, &mut Pos)> {
+        let cur = self.current.clone()?;
+        match self.docs.get_mut(&cur) {
+            Some(Doc::Text { buf, cursor, .. }) => Some((buf, cursor)),
+            _ => None,
+        }
+    }
+
+    fn stash_cursor(&mut self) {
+        let c = self.vim.cursor;
+        if let Some((_, cursor)) = self.current_text() {
+            *cursor = c;
+        }
+    }
+
+    fn open_file(&mut self, ctx: &egui::Context, rel: &Path, line: Option<usize>) {
+        let rel = rel.to_path_buf();
+        let path = self.files.join(&rel);
+        if !path.is_file() {
+            return;
+        }
+        if self.current.as_ref() != Some(&rel) {
+            self.save_current_quiet();
+            self.stash_cursor();
+        }
+        if !self.docs.contains_key(&rel) {
+            let doc = match std::fs::read(&path) {
+                Ok(bytes) if util::looks_textual(&bytes) => {
+                    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+                    let eol = text.ends_with('\n');
+                    let body = if eol {
+                        &text[..text.len() - 1]
+                    } else {
+                        &text[..]
+                    };
+                    Doc::Text {
+                        buf: Buffer::from_str(body),
+                        cursor: Pos::default(),
+                        mtime: mtime(&path),
+                        eol,
+                    }
+                }
+                Ok(bytes) if util::is_image(&rel) => match image::load_from_memory(&bytes) {
+                    Ok(img) => {
+                        let img = img.to_rgba8();
+                        let size = [img.width() as usize, img.height() as usize];
+                        let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                        let tex = ctx.load_texture(
+                            format!("img-{}", rel.display()),
+                            ci,
+                            egui::TextureOptions::LINEAR,
+                        );
+                        Doc::Image { tex, size }
+                    }
+                    Err(_) => Doc::Binary {
+                        bytes: bytes.len() as u64,
+                    },
+                },
+                Ok(bytes) => Doc::Binary {
+                    bytes: bytes.len() as u64,
+                },
+                Err(_) => return,
+            };
+            self.docs.insert(rel.clone(), doc);
+        }
+        let mut cursor = Pos::default();
+        if let Some(Doc::Text { buf, cursor: c, .. }) = self.docs.get_mut(&rel) {
+            cursor = *c;
+            if let Some(l) = line {
+                let l = l.saturating_sub(1).min(buf.last_line());
+                cursor = Pos::new(l, buf.first_non_blank(l));
+            }
+            cursor = buf.clamp(cursor, false);
+        }
+        let switched = self.current.as_ref() != Some(&rel);
+        self.current = Some(rel.clone());
+        self.vim.reset_for_buffer(cursor);
+        if switched {
+            self.view.reset();
+        } else {
+            self.view.center_cursor();
+        }
+        self.view.focus();
+        if let Some(parent) = rel.parent() {
+            let mut a = Some(parent);
+            while let Some(p) = a.filter(|p| !p.as_os_str().is_empty()) {
+                self.expanded.insert(p.to_path_buf());
+                a = p.parent();
+            }
+            self.selected_dir = parent.to_path_buf();
+        }
+    }
+
+    fn write_doc(files: &Path, rel: &Path, doc: &mut Doc) -> Result<bool, String> {
+        if let Doc::Text {
+            buf,
+            mtime: mt,
+            eol,
+            ..
+        } = doc
+        {
+            if !buf.is_dirty() {
+                return Ok(false);
+            }
+            let mut text = buf.to_string();
+            if *eol {
+                text.push('\n');
+            }
+            let path = files.join(rel);
+            util::write_atomic(&path, text.as_bytes())
+                .map_err(|e| format!("Could not save {}: {e}", rel.display()))?;
+            buf.mark_saved();
+            *mt = mtime(&path);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn save_current_quiet(&mut self) {
+        let Some(cur) = self.current.clone() else {
+            return;
+        };
+        if let Some(doc) = self.docs.get_mut(&cur) {
+            let _ = Self::write_doc(&self.files, &cur, doc);
+        }
+    }
+
+    fn save_all(&mut self) -> Result<(), String> {
+        let mut err = None;
+        for (rel, doc) in self.docs.iter_mut() {
+            if let Err(e) = Self::write_doc(&self.files, rel, doc) {
+                err = Some(e);
+            }
+        }
+        err.map_or(Ok(()), Err)
+    }
+
+    fn any_dirty(&self) -> bool {
+        self.docs
+            .values()
+            .any(|d| matches!(d, Doc::Text { buf, .. } if buf.is_dirty()))
+    }
+
+    /// Re-read open documents changed on disk (e.g. by git restore or another
+    /// editor). Unsaved local edits win.
+    fn reload_changed(&mut self, force: bool) {
+        let mut gone = Vec::new();
+        for (rel, doc) in self.docs.iter_mut() {
+            let path = self.files.join(rel);
+            if !path.exists() {
+                gone.push(rel.clone());
+                continue;
+            }
+            if let Doc::Text {
+                buf,
+                mtime: mt,
+                eol,
+                cursor,
+            } = doc
+            {
+                let now = mtime(&path);
+                if now != *mt
+                    && (force || !buf.is_dirty())
+                    && let Ok(text) = std::fs::read_to_string(&path)
+                {
+                    let text = text.replace("\r\n", "\n");
+                    let new_eol = text.ends_with('\n');
+                    let body = if new_eol {
+                        &text[..text.len() - 1]
+                    } else {
+                        &text[..]
+                    };
+                    if body != buf.to_string() {
+                        buf.replace_all(body, *cursor);
+                    }
+                    buf.mark_saved();
+                    *eol = new_eol;
+                    *mt = now;
+                }
+            }
+        }
+        for g in gone {
+            self.docs.remove(&g);
+            if self.current.as_ref() == Some(&g) {
+                self.current = None;
+            }
+        }
+        // Keep the Vim cursor valid for the current buffer.
+        if let Some(cur) = self.current.clone()
+            && let Some(Doc::Text { buf, .. }) = self.docs.get(&cur)
+        {
+            self.vim.cursor = buf.clamp(
+                self.vim.cursor,
+                matches!(self.vim.mode(), Mode::Insert | Mode::Replace),
+            );
+        }
+    }
+
+    fn rescan(&mut self) {
+        self.tree = scan(&self.files, Path::new(""));
+        self.tree_at = Instant::now();
+    }
+
+    // ------------------------------------------------------------------ compile
+
+    fn start_compile(&mut self) {
+        if self.compile_rx.is_some() {
+            self.compile_queued = true;
+            return;
+        }
+        let _ = self.save_all();
+        let (tx, rx) = channel();
+        let stop = StopHandle::default();
+        let src = self.files.clone();
+        let build = self.project.build_dir();
+        let main = self.project.meta.main_file.clone();
+        let engine = self.project.meta.engine;
+        let stop2 = stop.clone();
+        std::thread::spawn(move || {
+            let r = compile::run_blocking(&src, &build, &main, engine, Some(stop2));
+            let _ = tx.send(r);
+        });
+        self.compile_rx = Some(rx);
+        self.compile_stop = stop;
+        self.compile_started = Instant::now();
+        self.compile_due = None;
+    }
+
+    fn poll_compile(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.compile_rx else { return };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.compile_rx = None;
+                if let Some(pdf) = &r.pdf {
+                    self.pdf.load(pdf);
+                }
+                if r.count(Level::Error) > 0
+                    && self
+                        .last_result
+                        .as_ref()
+                        .is_none_or(|p| p.count(Level::Error) == 0)
+                    && r.pdf.is_none()
+                {
+                    self.show_log = true;
+                }
+                self.last_result = Some(r);
+                if self.compile_queued {
+                    self.compile_queued = false;
+                    self.start_compile();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100))
+            }
+            Err(_) => self.compile_rx = None,
+        }
+    }
+
+    fn recompile_from_scratch(&mut self) {
+        let build = self.project.build_dir();
+        if build.starts_with(self.project.dir.as_path()) {
+            let _ = std::fs::remove_dir_all(&build);
+        }
+        self.pdf.clear();
+        self.start_compile();
+    }
+
+    // ------------------------------------------------------------------ git
+
+    fn start_commit(&mut self, op: GitOp, message: String, restore_to: Option<(String, String)>) {
+        if self.git_rx.is_some() {
+            return;
+        }
+        let _ = self.save_all();
+        let dir = self.files.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let r = match restore_to {
+                Some((hash, label)) => git::restore(&dir, &hash, &label),
+                None => git::commit_all(&dir, &message),
+            };
+            let _ = tx.send((op, r));
+        });
+        self.git_rx = Some(rx);
+        self.last_commit_try = Instant::now();
+    }
+
+    fn poll_git(&mut self, ctx: &egui::Context, sh: &mut Shared) {
+        let Some(rx) = &self.git_rx else { return };
+        match rx.try_recv() {
+            Ok((op, r)) => {
+                self.git_rx = None;
+                match r {
+                    Ok(Some(hash)) => {
+                        self.last_commit = Some((SystemTime::now(), hash.clone()));
+                        match op {
+                            GitOp::Manual => sh.toasts.success(format!("Committed version {hash}")),
+                            GitOp::Restore => sh
+                                .toasts
+                                .success("Restored. The restore was recorded as a new version."),
+                            GitOp::Auto => {}
+                        }
+                        if self.right == RightPane::History {
+                            self.load_history();
+                        }
+                    }
+                    Ok(None) => {
+                        if op == GitOp::Manual {
+                            sh.toasts.info("Nothing changed since the last version");
+                        }
+                    }
+                    Err(e) => sh.toasts.error(format!("Git: {e}")),
+                }
+                if op == GitOp::Restore {
+                    self.reload_changed(true);
+                    self.rescan();
+                    self.start_compile();
+                }
+                self.project.touch();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150))
+            }
+            Err(_) => self.git_rx = None,
+        }
+    }
+
+    fn load_history(&mut self) {
+        let dir = self.files.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(git::log(&dir, 2000));
+        });
+        self.history.loading = Some(rx);
+    }
+
+    fn load_patch(&mut self, hash: String) {
+        let dir = self.files.clone();
+        let (tx, rx) = channel();
+        self.history.selected = Some(hash.clone());
+        std::thread::spawn(move || {
+            let r = git::show(&dir, &hash);
+            let _ = tx.send((hash, r));
+        });
+        self.history.patch_rx = Some(rx);
+    }
+
+    fn poll_history(&mut self) {
+        if let Some(rx) = &self.history.loading
+            && let Ok(r) = rx.try_recv()
+        {
+            self.history.loading = None;
+            match r {
+                Ok(c) => {
+                    self.history.commits = c;
+                    self.history.error = None;
+                }
+                Err(e) => self.history.error = Some(e),
+            }
+        }
+        if let Some(rx) = &self.history.patch_rx
+            && let Ok((hash, r)) = rx.try_recv()
+        {
+            self.history.patch_rx = None;
+            self.history.patch = Some((hash, r.unwrap_or_else(|e| e)));
+        }
+    }
+
+    /// Save and commit right now (waiting for any running commit first), so a
+    /// destructive file operation can always be undone from History.
+    fn snapshot(&mut self, message: &str) {
+        let _ = self.save_all();
+        if let Some(rx) = self.git_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        if let Ok(Some(hash)) = git::commit_all(&self.files, message) {
+            self.last_commit = Some((SystemTime::now(), hash));
+        }
+    }
+
+    /// Save everything and record a final commit (synchronously).
+    pub fn close(&mut self, settings: &Settings) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        self.stash_cursor();
+        let _ = self.save_all();
+        self.compile_stop.stop();
+        // Wait for a running commit so two never race.
+        if let Some(rx) = self.git_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(10));
+        }
+        if settings.autocommit {
+            let _ = git::commit_all(&self.files, "Auto-commit on close");
+        }
+        self.project.touch();
+    }
+
+    // ------------------------------------------------------------------ export
+
+    fn export_zip(&self, sh: &mut Shared) {
+        let p = self.project.clone();
+        let tx = sh.jobs.clone();
+        std::thread::spawn(move || {
+            let dir = crate::config::downloads_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let out = util::unique_path(&dir, &p.meta.name, "zip");
+            match crate::project::zip_project(&p, &out) {
+                Ok(()) => {
+                    let _ = tx.send(JobMsg::Toast(
+                        format!(
+                            "Saved {}",
+                            out.file_name().unwrap_or_default().to_string_lossy()
+                        ),
+                        ToastKind::Success,
+                        Some(out),
+                    ));
+                }
+                Err(e) => {
+                    let _ = tx.send(JobMsg::Toast(
+                        format!("Download failed: {e}"),
+                        ToastKind::Error,
+                        None,
+                    ));
+                }
+            }
+        });
+    }
+
+    fn export_pdf(&self, sh: &mut Shared) {
+        let src = self.project.pdf_path();
+        if !src.exists() {
+            sh.toasts
+                .error("There is no PDF yet. Compile the project first.");
+            return;
+        }
+        let dir = crate::config::downloads_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let out = util::unique_path(&dir, &self.project.meta.name, "pdf");
+        match std::fs::copy(&src, &out) {
+            Ok(_) => sh.toasts.push(
+                format!(
+                    "Saved {}",
+                    out.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                ToastKind::Success,
+                Some(out),
+            ),
+            Err(e) => sh.toasts.error(format!("Download failed: {e}")),
+        }
+    }
+
+    fn export_version(&self, sh: &mut Shared, hash: &str, short: &str) {
+        let dir = crate::config::downloads_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let out = util::unique_path(
+            &dir,
+            &format!("{} ({short})", self.project.meta.name),
+            "zip",
+        );
+        match git::archive_zip(&self.files, hash, &out) {
+            Ok(()) => sh.toasts.push(
+                format!(
+                    "Saved {}",
+                    out.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                ToastKind::Success,
+                Some(out),
+            ),
+            Err(e) => sh.toasts.error(format!("Download failed: {e}")),
+        }
+    }
+
+    fn import_files(&mut self, paths: Vec<PathBuf>, sh: &mut Shared) {
+        let mut n = 0;
+        for p in paths {
+            let Some(name) = p.file_name() else { continue };
+            let dst = self.files.join(&self.selected_dir).join(name);
+            if !dst.starts_with(&self.files) {
+                continue;
+            }
+            let r = if p.is_dir() {
+                util::copy_dir(&p, &dst, &|rel| util::is_git_path(rel))
+            } else {
+                std::fs::copy(&p, &dst).map(|_| ())
+            };
+            match r {
+                Ok(()) => n += 1,
+                Err(e) => sh
+                    .toasts
+                    .error(format!("Could not add {}: {e}", p.display())),
+            }
+        }
+        if n > 0 {
+            sh.toasts
+                .success(format!("Added {n} item{}", if n == 1 { "" } else { "s" }));
+            self.rescan();
+        }
+    }
+
+    // ------------------------------------------------------------------ UI
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared) -> WsAction {
+        let ctx = ui.ctx().clone();
+        let mut action = WsAction::None;
+        self.poll_compile(&ctx);
+        self.poll_git(&ctx, sh);
+        self.poll_history();
+        if let Some(rx) = &self.upload_rx
+            && let Ok(paths) = rx.try_recv()
+        {
+            self.upload_rx = None;
+            self.import_files(paths, sh);
+        }
+
+        // Files dropped onto the window are added to the selected folder.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.import_files(dropped, sh);
+        }
+
+        // Global shortcuts (taken before the editor sees them).
+        if self.modal.is_none() {
+            let (save, build) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
+                    i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
+                )
+            });
+            if save {
+                let _ = self.save_all();
+                self.start_compile();
+            }
+            if build {
+                self.start_compile();
+            }
+        }
+
+        // ---- timers
+        let now = Instant::now();
+        if let Some(t) = self.last_edit {
+            if now.duration_since(t) > Duration::from_millis(700)
+                && self.any_dirty()
+                && let Err(e) = self.save_all()
+            {
+                sh.toasts.error(e);
+            }
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
+        if let Some(due) = self.compile_due {
+            if now >= due {
+                self.compile_due = None;
+                self.start_compile();
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+        if sh.settings.autocommit
+            && now.duration_since(self.last_commit_try)
+                >= Duration::from_secs(sh.settings.autocommit_secs.max(10))
+        {
+            let msg = "Auto-commit".to_string();
+            self.start_commit(GitOp::Auto, msg, None);
+        }
+        if sh.settings.autocommit {
+            let left = Duration::from_secs(sh.settings.autocommit_secs.max(10))
+                .saturating_sub(now.duration_since(self.last_commit_try));
+            ctx.request_repaint_after(left + Duration::from_millis(50));
+        }
+        if now.duration_since(self.file_check_at) > Duration::from_millis(1500) {
+            self.file_check_at = now;
+            self.reload_changed(false);
+            ctx.request_repaint_after(Duration::from_millis(1600));
+        }
+        if now.duration_since(self.tree_at) > Duration::from_secs(3) {
+            self.rescan();
+        }
+
+        let c = sh.colors.clone();
+        let bar_frame = egui::Frame::new()
+            .fill(c.panel)
+            .inner_margin(egui::Margin::symmetric(10, 6));
+
+        // ---------------------------------------------------------------- top bar
+        egui::Panel::top("ws-top").frame(bar_frame).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .button("⏴ Projects")
+                    .on_hover_text("Back to all projects (:q)")
+                    .clicked()
+                {
+                    action = WsAction::Home;
+                }
+                ui.separator();
+                let name = RichText::new(&self.project.meta.name).strong().color(c.fg);
+                if ui
+                    .add(egui::Label::new(name).sense(egui::Sense::click()))
+                    .on_hover_text("Click to rename")
+                    .clicked()
+                {
+                    self.modal = Some(Modal::RenameProject {
+                        name: self.project.meta.name.clone(),
+                    });
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("⚙").on_hover_text("Settings").clicked() {
+                        *sh.show_settings = !*sh.show_settings;
+                    }
+                    ui.menu_button("⬇ Download", |ui| {
+                        if ui.button("Source (.zip)").clicked() {
+                            self.export_zip(sh);
+                            ui.close();
+                        }
+                        if ui.button("PDF").clicked() {
+                            self.export_pdf(sh);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Save as template…").clicked() {
+                            self.modal = Some(Modal::SaveTemplate {
+                                name: self.project.meta.name.clone(),
+                                desc: String::new(),
+                            });
+                            ui.close();
+                        }
+                        if ui.button("Open project folder").clicked() {
+                            util::open_external(&self.files);
+                            ui.close();
+                        }
+                    });
+                    let hist = ui.selectable_label(self.right == RightPane::History, "🕓 History");
+                    if hist.clicked() {
+                        self.right = if self.right == RightPane::History {
+                            RightPane::Pdf
+                        } else {
+                            RightPane::History
+                        };
+                        if self.right == RightPane::History {
+                            self.load_history();
+                        }
+                    }
+                    if ui
+                        .button("✔ Commit")
+                        .on_hover_text("Record a named version now")
+                        .clicked()
+                    {
+                        self.modal = Some(Modal::Commit {
+                            message: String::new(),
+                        });
+                    }
+                    ui.separator();
+                    // Log button with counts
+                    let (errs, warns) = self
+                        .last_result
+                        .as_ref()
+                        .map(|r| (r.count(Level::Error), r.count(Level::Warning)))
+                        .unwrap_or((0, 0));
+                    let log_text = if errs > 0 {
+                        RichText::new(format!("✖ {errs}  ⚠ {warns}")).color(c.error)
+                    } else if warns > 0 {
+                        RichText::new(format!("⚠ {warns}")).color(c.warning)
+                    } else {
+                        RichText::new("Logs").color(c.fg)
+                    };
+                    if ui
+                        .selectable_label(self.show_log, log_text)
+                        .on_hover_text("Errors, warnings and the raw log")
+                        .clicked()
+                    {
+                        self.show_log = !self.show_log;
+                    }
+                    egui::ComboBox::from_id_salt("engine")
+                        .selected_text(self.project.meta.engine.label())
+                        .width(90.0)
+                        .show_ui(ui, |ui| {
+                            for e in Engine::ALL {
+                                if ui
+                                    .selectable_value(&mut self.project.meta.engine, e, e.label())
+                                    .changed()
+                                {
+                                    let _ = self.project.save_meta();
+                                    self.start_compile();
+                                }
+                            }
+                        });
+                    ui.menu_button("▾", |ui| {
+                        if ui
+                            .checkbox(&mut sh.settings.auto_compile, "Auto compile")
+                            .changed()
+                        {
+                            sh.settings_changed = true;
+                        }
+                        if ui.button("Recompile from scratch").clicked() {
+                            self.recompile_from_scratch();
+                            ui.close();
+                        }
+                        if self.compile_rx.is_some() && ui.button("Stop compilation").clicked() {
+                            self.compile_stop.stop();
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Main document").small().color(c.dim));
+                        let mut files = Vec::new();
+                        all_files(&self.tree, &mut files);
+                        for f in files
+                            .iter()
+                            .filter(|f| f.extension().is_some_and(|e| e == "tex"))
+                        {
+                            let s = f.to_string_lossy().into_owned();
+                            if ui
+                                .selectable_label(self.project.meta.main_file == s, &s)
+                                .clicked()
+                            {
+                                self.project.meta.main_file = s;
+                                let _ = self.project.save_meta();
+                                self.pdf.clear();
+                                self.start_compile();
+                                ui.close();
+                            }
+                        }
+                    });
+                    let compiling = self.compile_rx.is_some();
+                    let label = if compiling {
+                        format!(
+                            "⟳ Compiling… {:.0}s",
+                            self.compile_started.elapsed().as_secs_f32()
+                        )
+                    } else {
+                        "▶ Recompile".to_string()
+                    };
+                    let btn = egui::Button::new(RichText::new(label).color(c.on_accent).strong())
+                        .fill(c.accent);
+                    if ui
+                        .add(btn)
+                        .on_hover_text("Ctrl+Enter · :w compiles too")
+                        .clicked()
+                    {
+                        if compiling {
+                            self.compile_queued = true;
+                        } else {
+                            self.start_compile();
+                        }
+                    }
+                });
+            });
+        });
+
+        // ---------------------------------------------------------------- status line
+        let status_frame = egui::Frame::new()
+            .fill(c.deep)
+            .inner_margin(egui::Margin::symmetric(0, 0));
+        egui::Panel::bottom("ws-status")
+            .frame(status_frame)
+            .exact_size(sh.look.base_size * 2.0 + 6.0)
+            .show(ui, |ui| {
+                self.status_line(ui, &c);
+            });
+
+        // ---------------------------------------------------------------- log
+        if self.show_log {
+            egui::Panel::bottom("ws-log")
+                .resizable(true)
+                .default_size(200.0)
+                .min_size(80.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(c.panel)
+                        .inner_margin(egui::Margin::same(8)),
+                )
+                .show(ui, |ui| {
+                    if let Some((file, line)) = self.log_ui(ui, &c) {
+                        self.open_file(&ctx, Path::new(&file), Some(line));
+                    }
+                });
+        }
+
+        // ---------------------------------------------------------------- tree
+        egui::Panel::left("ws-tree")
+            .resizable(true)
+            .default_size(220.0)
+            .min_size(140.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(c.panel)
+                    .inner_margin(egui::Margin::symmetric(6, 8)),
+            )
+            .show(ui, |ui| {
+                self.tree_panel(ui, &ctx, sh, &c);
+            });
+
+        // ---------------------------------------------------------------- right pane
+        let avail_w = ui.available_width();
+        egui::Panel::right("ws-right")
+            .resizable(true)
+            .default_size((avail_w * 0.48).max(300.0))
+            .min_size(220.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(c.deep)
+                    .inner_margin(egui::Margin::ZERO),
+            )
+            .show(ui, |ui| match self.right {
+                RightPane::Pdf => self.pdf_pane(ui, &ctx, &c),
+                RightPane::History => self.history_pane(ui, sh, &c),
+            });
+
+        // ---------------------------------------------------------------- editor
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let active = self.modal.is_none() && !*sh.show_settings;
+            let font = sh.settings.editor_font_size;
+            let cur = self.current.clone();
+            let mut effects = Vec::new();
+            let mut edited = false;
+            match cur.as_ref().and_then(|c| self.docs.get_mut(c)) {
+                Some(Doc::Text { buf, .. }) => {
+                    // Errors and warnings from the last compile, for the gutter.
+                    self.view.marks.clear();
+                    if let (Some(r), Some(cur)) = (&self.last_result, &cur) {
+                        for e in &r.entries {
+                            let (Some(f), Some(l)) = (&e.file, e.line) else {
+                                continue;
+                            };
+                            if e.level == Level::BadBox || Path::new(f) != cur.as_path() || l == 0 {
+                                continue;
+                            }
+                            let m = self
+                                .view
+                                .marks
+                                .entry(l - 1)
+                                .or_insert((e.level == Level::Error, String::new()));
+                            m.0 |= e.level == Level::Error;
+                            if !m.1.is_empty() {
+                                m.1.push('\n');
+                            }
+                            m.1.push_str(&e.message);
+                        }
+                    }
+                    let out = self.view.show(ui, buf, &mut self.vim, &c, font, active);
+                    effects = out.effects;
+                    edited = out.edited;
+                }
+                Some(Doc::Image { tex, size }) => {
+                    let avail = ui.available_size();
+                    let scale = (avail.x / size[0] as f32)
+                        .min(avail.y / size[1] as f32)
+                        .min(1.0)
+                        * 0.95;
+                    ui.centered_and_justified(|ui| {
+                        ui.add(egui::Image::new((
+                            tex.id(),
+                            egui::vec2(size[0] as f32, size[1] as f32) * scale,
+                        )));
+                    });
+                }
+                Some(Doc::Binary { bytes }) => {
+                    let b = *bytes;
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.label(
+                            RichText::new("This file cannot be edited here")
+                                .heading()
+                                .color(c.dim),
+                        );
+                        ui.label(format!(
+                            "{} · {:.1} KB",
+                            cur.as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            b as f32 / 1024.0
+                        ));
+                        if ui.button("Open with the default app").clicked()
+                            && let Some(p) = &cur
+                        {
+                            util::open_external(&self.files.join(p));
+                        }
+                    });
+                }
+                None => {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.label(
+                            RichText::new("Pick a file from the tree")
+                                .heading()
+                                .color(c.dim),
+                        );
+                    });
+                }
+            }
+            if edited {
+                self.last_edit = Some(Instant::now());
+                if sh.settings.auto_compile {
+                    self.compile_due = Some(Instant::now() + Duration::from_millis(1500));
+                }
+            }
+            for e in effects {
+                match e {
+                    Effect::Save => {
+                        match self.save_all() {
+                            Ok(()) => {
+                                if let Some(cur) = &self.current {
+                                    self.vim.set_message(
+                                        format!("\"{}\" written", cur.display()),
+                                        false,
+                                    );
+                                }
+                            }
+                            Err(e) => self.vim.set_message(e, true),
+                        }
+                        self.start_compile();
+                    }
+                    Effect::Compile => self.start_compile(),
+                    Effect::Quit { .. } | Effect::SaveQuit => {
+                        let _ = self.save_all();
+                        action = WsAction::Home;
+                    }
+                    Effect::OpenFile(name) => match util::safe_relative(&name) {
+                        Some(rel) => {
+                            let path = self.files.join(&rel);
+                            if !path.exists() {
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                if let Err(e) = std::fs::write(&path, "") {
+                                    self.vim
+                                        .set_message(format!("Cannot create {name}: {e}"), true);
+                                    continue;
+                                }
+                                self.rescan();
+                            }
+                            self.open_file(&ctx, &rel, None);
+                        }
+                        None => self
+                            .vim
+                            .set_message(format!("E499: Invalid file name: {name}"), true),
+                    },
+                    _ => {}
+                }
+            }
+        });
+
+        self.modals(&ctx, sh, &c);
+        if matches!(action, WsAction::Home) {
+            self.stash_cursor();
+        }
+        action
+    }
+
+    fn status_line(&mut self, ui: &mut egui::Ui, c: &Colors) {
+        let rect = ui.max_rect();
+        let mode = self.vim.mode();
+        let (label, color) = match mode {
+            Mode::Normal => ("NORMAL", c.accent),
+            Mode::Insert => ("INSERT", c.success),
+            Mode::Replace => ("REPLACE", c.error),
+            Mode::Visual => ("VISUAL", c.syn_command),
+            Mode::VisualLine => ("V-LINE", c.syn_command),
+            Mode::Command => ("COMMAND", c.warning),
+        };
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            // A solid badge (a disabled button would be drawn faded).
+            egui::Frame::new()
+                .fill(color)
+                .inner_margin(egui::Margin::symmetric(10, 3))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(label)
+                            .strong()
+                            .monospace()
+                            .color(crate::theme::Palette::on(color)),
+                    );
+                });
+            if mode == Mode::Command {
+                let prefix = match self.vim.cmd_kind() {
+                    crate::editor::vim::CmdKind::Ex => ":",
+                    crate::editor::vim::CmdKind::SearchFwd => "/",
+                    crate::editor::vim::CmdKind::SearchBack => "?",
+                };
+                ui.label(
+                    RichText::new(format!("{prefix}{}▏", self.vim.cmdline))
+                        .monospace()
+                        .color(c.fg),
+                );
+            } else {
+                if let Some(cur) = &self.current {
+                    let dirty =
+                        matches!(self.docs.get(cur), Some(Doc::Text { buf, .. }) if buf.is_dirty());
+                    let main = cur.to_string_lossy() == self.project.meta.main_file;
+                    ui.label(
+                        RichText::new(format!(
+                            "{}{}{}",
+                            cur.display(),
+                            if dirty { " [+]" } else { "" },
+                            if main { "  (main)" } else { "" }
+                        ))
+                        .monospace()
+                        .color(c.fg),
+                    );
+                }
+                if let Some((msg, err)) = self.vim.message() {
+                    ui.label(RichText::new(msg).monospace().color(if err {
+                        c.error
+                    } else {
+                        c.dim
+                    }));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_space(8.0);
+                if let Some(Doc::Text { buf, .. }) =
+                    self.current.as_ref().and_then(|p| self.docs.get(p))
+                {
+                    let cur = self.vim.cursor;
+                    let pct = if buf.line_count() <= 1 {
+                        100
+                    } else {
+                        (cur.line * 100) / (buf.line_count() - 1)
+                    };
+                    ui.label(
+                        RichText::new(format!("{}:{}  {pct}%", cur.line + 1, cur.col + 1))
+                            .monospace()
+                            .color(c.dim),
+                    );
+                }
+                let pending = self.vim.pending_keys();
+                if !pending.is_empty() {
+                    ui.label(RichText::new(pending).monospace().color(c.accent));
+                }
+                if self.git_rx.is_some() {
+                    ui.label(RichText::new("committing…").small().color(c.dim));
+                } else if let Some((t, hash)) = &self.last_commit {
+                    let secs = SystemTime::now()
+                        .duration_since(*t)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    let ts = chrono::Utc::now().timestamp() - secs;
+                    ui.label(
+                        RichText::new(format!("✔ {hash} · {}", util::ago(ts)))
+                            .small()
+                            .color(c.dim),
+                    )
+                    .on_hover_text("Last git commit. Versions are recorded automatically.");
+                }
+                if let Some(r) = &self.last_result
+                    && self.compile_rx.is_none()
+                {
+                    let txt = if r.tool_missing.is_some() {
+                        RichText::new("TeX not installed").color(c.error)
+                    } else if r.pdf.is_none() {
+                        RichText::new("compile failed").color(c.error)
+                    } else {
+                        RichText::new(format!("compiled in {:.1}s", r.duration.as_secs_f32()))
+                            .color(c.dim)
+                    };
+                    ui.label(txt.small());
+                }
+            });
+        });
+        let _ = rect;
+    }
+
+    fn log_ui(&mut self, ui: &mut egui::Ui, c: &Colors) -> Option<(String, usize)> {
+        let mut jump = None;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Compile log").strong());
+            ui.selectable_value(&mut self.raw_log, false, "Issues");
+            ui.selectable_value(&mut self.raw_log, true, "Raw log");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.small_button("✖").clicked() {
+                    self.show_log = false;
+                }
+            });
+        });
+        ui.separator();
+        let Some(r) = &self.last_result else {
+            ui.label(RichText::new("Not compiled yet").color(c.dim));
+            return None;
+        };
+        if self.raw_log {
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&r.raw_log).monospace().small())
+                            .selectable(true),
+                    );
+                });
+            return None;
+        }
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if r.entries.is_empty() {
+                    if r.pdf.is_some() {
+                        ui.label(RichText::new("✔ No errors or warnings").color(c.success));
+                    } else {
+                        ui.label(RichText::new(&r.raw_log).monospace().color(c.error));
+                    }
+                }
+                let mut entries: Vec<_> = r.entries.iter().collect();
+                entries.sort_by_key(|e| e.level);
+                for e in entries {
+                    let (icon, col) = match e.level {
+                        Level::Error => ("✖", c.error),
+                        Level::Warning => ("⚠", c.warning),
+                        Level::BadBox => ("▭", c.dim),
+                    };
+                    let loc = match (&e.file, e.line) {
+                        (Some(f), Some(l)) => format!("{f}:{l}"),
+                        (Some(f), None) => f.clone(),
+                        (None, Some(l)) => format!("line {l}"),
+                        _ => String::new(),
+                    };
+                    let resp = ui
+                        .horizontal(|ui| {
+                            ui.label(RichText::new(icon).color(col));
+                            if !loc.is_empty() {
+                                ui.label(RichText::new(&loc).monospace().color(c.accent));
+                            }
+                            ui.label(RichText::new(&e.message).color(c.fg));
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if !e.context.is_empty() {
+                        ui.indent(("ctx", &e.message, e.line), |ui| {
+                            ui.label(RichText::new(&e.context).monospace().small().color(c.dim));
+                        });
+                    }
+                    if resp.clicked() {
+                        let file = e
+                            .file
+                            .clone()
+                            .unwrap_or_else(|| self.project.meta.main_file.clone());
+                        if let Some(l) = e.line {
+                            jump = Some((file, l));
+                        }
+                    }
+                    if resp.hovered() && e.line.is_some() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                }
+            });
+        jump
+    }
+
+    fn tree_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui
+                .small_button("+ File")
+                .on_hover_text("New file")
+                .clicked()
+            {
+                self.modal = Some(Modal::NewEntry {
+                    dir: self.selected_dir.clone(),
+                    name: String::new(),
+                    folder: false,
+                });
+            }
+            if ui
+                .small_button("+ Folder")
+                .on_hover_text("New folder")
+                .clicked()
+            {
+                self.modal = Some(Modal::NewEntry {
+                    dir: self.selected_dir.clone(),
+                    name: String::new(),
+                    folder: true,
+                });
+            }
+            if ui
+                .small_button("⬆ Upload")
+                .on_hover_text("Add files (or drop them onto the window)")
+                .clicked()
+                && self.upload_rx.is_none()
+            {
+                let (tx, rx) = channel();
+                let zenity = self.has_zenity;
+                std::thread::spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .set_title("Add files to the project")
+                        .pick_files();
+                    let paths = match picked {
+                        Some(p) => p,
+                        None if zenity => {
+                            // Fallback when no portal file chooser answered.
+                            std::process::Command::new("zenity")
+                                .args([
+                                    "--file-selection",
+                                    "--multiple",
+                                    "--separator=\n",
+                                    "--title=Add files to the project",
+                                ])
+                                .output()
+                                .ok()
+                                .filter(|o| o.status.success())
+                                .map(|o| {
+                                    String::from_utf8_lossy(&o.stdout)
+                                        .lines()
+                                        .map(PathBuf::from)
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        }
+                        None => Vec::new(),
+                    };
+                    let _ = tx.send(paths);
+                });
+                self.upload_rx = Some(rx);
+            }
+        });
+        let target = if self.selected_dir.as_os_str().is_empty() {
+            "/".to_string()
+        } else {
+            format!("{}/", self.selected_dir.display())
+        };
+        ui.label(
+            RichText::new(format!("New files go into {target}"))
+                .small()
+                .color(c.faint),
+        );
+        ui.separator();
+        let tree = self.tree.clone();
+        let mut open: Option<PathBuf> = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                // Clicking the empty area selects the root folder.
+                self.tree_nodes(ui, &tree, 0, &mut open, sh, c);
+                let rest = ui.allocate_response(
+                    ui.available_size().max(egui::vec2(10.0, 40.0)),
+                    egui::Sense::click(),
+                );
+                if rest.clicked() {
+                    self.selected_dir = PathBuf::new();
+                }
+                rest.context_menu(|ui| {
+                    if ui.button("New file…").clicked() {
+                        self.modal = Some(Modal::NewEntry {
+                            dir: PathBuf::new(),
+                            name: String::new(),
+                            folder: false,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("New folder…").clicked() {
+                        self.modal = Some(Modal::NewEntry {
+                            dir: PathBuf::new(),
+                            name: String::new(),
+                            folder: true,
+                        });
+                        ui.close();
+                    }
+                    if ui.button("Open project folder").clicked() {
+                        util::open_external(&self.files);
+                        ui.close();
+                    }
+                });
+            });
+        if let Some(p) = open {
+            self.open_file(ctx, &p, None);
+        }
+        if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
+            let r = ui.max_rect();
+            ui.painter().rect_stroke(
+                r,
+                4.0,
+                egui::Stroke::new(2.0, c.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+    }
+
+    fn tree_nodes(
+        &mut self,
+        ui: &mut egui::Ui,
+        nodes: &[Node],
+        depth: usize,
+        open: &mut Option<PathBuf>,
+        sh: &mut Shared,
+        c: &Colors,
+    ) {
+        for n in nodes {
+            let is_open = self.expanded.contains(&n.rel);
+            let is_current = self.current.as_ref() == Some(&n.rel);
+            let is_main = n.rel.to_string_lossy() == self.project.meta.main_file;
+            let arrow = if n.is_dir {
+                if is_open { "▾ " } else { "▸ " }
+            } else {
+                "   "
+            };
+            let text = format!(
+                "{}{}{} {}",
+                "    ".repeat(depth),
+                arrow,
+                file_icon(&n.name, n.is_dir, is_open),
+                n.name
+            );
+            let mut rt = RichText::new(text).color(if is_current { c.on_accent } else { c.fg });
+            if is_main {
+                rt = rt.strong();
+            }
+            let selected_dir = n.is_dir && self.selected_dir == n.rel;
+            let w = ui.available_width();
+            let btn = egui::Button::new(rt)
+                .fill(if is_current {
+                    c.accent
+                } else if selected_dir {
+                    c.raised
+                } else {
+                    Color32::TRANSPARENT
+                })
+                .stroke(egui::Stroke::NONE)
+                .min_size(egui::vec2(w, 0.0))
+                .wrap_mode(egui::TextWrapMode::Truncate);
+            let resp = ui.add(btn);
+            let resp = if is_main {
+                resp.on_hover_text("Main document")
+            } else {
+                resp
+            };
+            if resp.clicked() {
+                if n.is_dir {
+                    if is_open {
+                        self.expanded.remove(&n.rel);
+                    } else {
+                        self.expanded.insert(n.rel.clone());
+                    }
+                    self.selected_dir = n.rel.clone();
+                } else {
+                    *open = Some(n.rel.clone());
+                }
+            }
+            resp.context_menu(|ui| {
+                let dir = if n.is_dir {
+                    n.rel.clone()
+                } else {
+                    n.rel.parent().map(|p| p.to_path_buf()).unwrap_or_default()
+                };
+                if !n.is_dir && ui.button("Open").clicked() {
+                    *open = Some(n.rel.clone());
+                    ui.close();
+                }
+                if ui.button("Rename…").clicked() {
+                    self.modal = Some(Modal::Rename {
+                        rel: n.rel.clone(),
+                        name: n.name.clone(),
+                    });
+                    ui.close();
+                }
+                if ui.button("Delete…").clicked() {
+                    self.modal = Some(Modal::Delete { rel: n.rel.clone() });
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("New file here…").clicked() {
+                    self.modal = Some(Modal::NewEntry {
+                        dir: dir.clone(),
+                        name: String::new(),
+                        folder: false,
+                    });
+                    ui.close();
+                }
+                if ui.button("New folder here…").clicked() {
+                    self.modal = Some(Modal::NewEntry {
+                        dir,
+                        name: String::new(),
+                        folder: true,
+                    });
+                    ui.close();
+                }
+                if !n.is_dir
+                    && n.name.ends_with(".tex")
+                    && !is_main
+                    && ui.button("Set as main document").clicked()
+                {
+                    self.project.meta.main_file = n.rel.to_string_lossy().into_owned();
+                    let _ = self.project.save_meta();
+                    self.pdf.clear();
+                    self.start_compile();
+                    sh.toasts
+                        .info(format!("{} is now the main document", n.name));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Open with default app").clicked() {
+                    util::open_external(&self.files.join(&n.rel));
+                    ui.close();
+                }
+            });
+            if n.is_dir && is_open {
+                self.tree_nodes(ui, &n.children, depth + 1, open, sh, c);
+            }
+        }
+    }
+
+    fn pdf_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, c: &Colors) {
+        egui::Panel::top("pdf-tools").frame(egui::Frame::new().fill(c.panel).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("⇥ Show in PDF").on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-click the PDF to jump back to the code.").clicked() {
+                    self.forward_sync();
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("+").on_hover_text("Zoom in (Ctrl+scroll)").clicked() {
+                        self.pdf.zoom_in();
+                    }
+                    ui.label(RichText::new(format!("{:.0}%", self.pdf.zoom * 100.0)).small().color(c.dim));
+                    if ui.small_button("-").on_hover_text("Zoom out").clicked() {
+                        self.pdf.zoom_out();
+                    }
+                    if ui.small_button("Fit").on_hover_text("Fit width").clicked() {
+                        self.pdf.zoom = 1.0;
+                    }
+                    if self.pdf.has_pdf() {
+                        ui.label(RichText::new(format!("{} / {}", self.pdf.current_page(), self.pdf.page_count())).small().color(c.dim));
+                    }
+                });
+            });
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if self.pdf.has_pdf() {
+                match self.pdf.ui(ui, Color32::WHITE, c.accent) {
+                    PdfAction::Jump(file, line) => {
+                        if let Ok(rel) = file.strip_prefix(&self.files) {
+                            let rel = rel.to_path_buf();
+                            self.open_file(ctx, &rel, Some(line));
+                        } else if let Some(rel) = file.canonicalize().ok().and_then(|f| {
+                            self.files
+                                .canonicalize()
+                                .ok()
+                                .and_then(|root| f.strip_prefix(root).ok().map(|r| r.to_path_buf()))
+                        }) {
+                            self.open_file(ctx, &rel, Some(line));
+                        }
+                    }
+                    PdfAction::None => {}
+                }
+            } else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(100.0);
+                    if self.compile_rx.is_some() {
+                        ui.add(egui::Spinner::new().size(28.0).color(c.accent));
+                        ui.label(RichText::new("Compiling…").color(c.dim));
+                    } else if let Some(r) = &self.last_result {
+                        ui.label(RichText::new("No PDF").heading().color(c.dim));
+                        if r.tool_missing.is_some() {
+                            ui.label(RichText::new(&r.raw_log).monospace().color(c.error));
+                        } else {
+                            ui.label(
+                                RichText::new(
+                                    "The document did not produce any pages. Check the log.",
+                                )
+                                .color(c.dim),
+                            );
+                            if ui.button("Show log").clicked() {
+                                self.show_log = true;
+                            }
+                        }
+                    } else {
+                        ui.label(RichText::new("Compile to see the PDF").color(c.dim));
+                    }
+                    if let Some(e) = &self.pdf.error {
+                        ui.label(RichText::new(e).color(c.error));
+                    }
+                });
+            }
+        });
+    }
+
+    fn forward_sync(&mut self) {
+        let Some(pdf) = self.pdf.path().map(|p| p.to_path_buf()) else {
+            return;
+        };
+        let Some(cur) = self.current.clone() else {
+            return;
+        };
+        let cursor = self.vim.cursor;
+        let abs = self.files.join(&cur);
+        // Search the current line, then the next few if it has no output.
+        for dl in 0..8 {
+            if let Some(t) = crate::pdf::synctex_forward(&pdf, &abs, cursor.line + 1 + dl, 0) {
+                self.pdf.show_target(t);
+                return;
+            }
+        }
+        self.vim
+            .set_message("No PDF position for this line (compile first?)", true);
+    }
+
+    fn history_pane(&mut self, ui: &mut egui::Ui, sh: &mut Shared, c: &Colors) {
+        egui::Panel::top("hist-tools")
+            .frame(
+                egui::Frame::new()
+                    .fill(c.panel)
+                    .inner_margin(egui::Margin::symmetric(8, 6)),
+            )
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("History").strong());
+                    ui.label(
+                        RichText::new(format!("{} versions", self.history.commits.len()))
+                            .small()
+                            .color(c.dim),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("✖")
+                            .on_hover_text("Back to the PDF")
+                            .clicked()
+                        {
+                            self.right = RightPane::Pdf;
+                        }
+                        if ui.small_button("⟳").clicked() {
+                            self.load_history();
+                        }
+                    });
+                });
+            });
+        let selected = self.history.selected.clone();
+        let commit = selected
+            .as_ref()
+            .and_then(|h| self.history.commits.iter().find(|x| &x.hash == h).cloned());
+        egui::Panel::top("hist-list")
+            .resizable(true)
+            .default_size(260.0)
+            .min_size(100.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(c.deep)
+                    .inner_margin(egui::Margin::symmetric(6, 4)),
+            )
+            .show(ui, |ui| {
+                if self.history.loading.is_some() && self.history.commits.is_empty() {
+                    ui.add(egui::Spinner::new().color(c.accent));
+                }
+                if let Some(e) = &self.history.error {
+                    ui.label(RichText::new(e).color(c.error));
+                }
+                let mut clicked = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut last_day = String::new();
+                        for cm in &self.history.commits {
+                            let day = util::local_date(cm.time);
+                            if day != last_day {
+                                ui.add_space(4.0);
+                                ui.label(RichText::new(&day).small().strong().color(c.accent));
+                                last_day = day;
+                            }
+                            let is_sel = selected.as_deref() == Some(cm.hash.as_str());
+                            let auto = cm.subject.starts_with("Auto-commit");
+                            let time = chrono::DateTime::from_timestamp(cm.time, 0)
+                                .map(|d| {
+                                    d.with_timezone(&chrono::Local)
+                                        .format("%H:%M:%S")
+                                        .to_string()
+                                })
+                                .unwrap_or_default();
+                            let text =
+                                RichText::new(format!("{time}  {}  {}", cm.short, cm.subject))
+                                    .color(if is_sel {
+                                        c.on_accent
+                                    } else if auto {
+                                        c.dim
+                                    } else {
+                                        c.fg
+                                    });
+                            let b = egui::Button::new(text)
+                                .fill(if is_sel {
+                                    c.accent
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .stroke(egui::Stroke::NONE)
+                                .min_size(egui::vec2(ui.available_width(), 0.0))
+                                .wrap_mode(egui::TextWrapMode::Truncate);
+                            if ui
+                                .add(b)
+                                .on_hover_text(format!(
+                                    "{}\n{} · {}",
+                                    cm.subject,
+                                    cm.author,
+                                    util::local_datetime(cm.time)
+                                ))
+                                .clicked()
+                            {
+                                clicked = Some(cm.hash.clone());
+                            }
+                        }
+                    });
+                if let Some(h) = clicked {
+                    self.load_patch(h);
+                }
+            });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            let Some(cm) = commit else {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(30.0);
+                    ui.label(RichText::new("Select a version to see what changed").color(c.dim));
+                    ui.label(
+                        RichText::new("Versions are committed to git automatically.")
+                            .small()
+                            .color(c.faint),
+                    );
+                });
+                return;
+            };
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button("↺ Restore this version").clicked() {
+                            self.modal = Some(Modal::Restore {
+                                hash: cm.hash.clone(),
+                                short: cm.short.clone(),
+                                when: util::local_datetime(cm.time),
+                            });
+                        }
+                        if ui.button("⬇ Download this version").clicked() {
+                            self.export_version(sh, &cm.hash, &cm.short);
+                        }
+                    });
+                });
+            ui.separator();
+            egui::ScrollArea::both()
+                .auto_shrink([false, false])
+                .id_salt("patch")
+                .show(ui, |ui| {
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(10, 4))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            match &self.history.patch {
+                                Some((h, text)) if *h == cm.hash => {
+                                    for line in text.lines().take(20000) {
+                                        let rt = RichText::new(line).monospace();
+                                        // Removed lines are also struck through and added
+                                        // lines tinted, so diffs read clearly even in
+                                        // monochrome themes like Lumon.
+                                        let rt = if line.starts_with("+++")
+                                            || line.starts_with("---")
+                                        {
+                                            rt.color(c.dim)
+                                        } else if line.starts_with('+') {
+                                            rt.color(c.success)
+                                                .background_color(c.success.gamma_multiply(0.14))
+                                        } else if line.starts_with('-') {
+                                            rt.color(c.error)
+                                                .strikethrough()
+                                                .background_color(c.error.gamma_multiply(0.10))
+                                        } else if line.starts_with("@@") {
+                                            rt.color(c.accent)
+                                        } else if line.starts_with("diff --git") {
+                                            rt.color(c.warning).strong()
+                                        } else {
+                                            rt.color(c.fg)
+                                        };
+                                        ui.add(egui::Label::new(rt).extend());
+                                    }
+                                }
+                                _ => {
+                                    ui.add(egui::Spinner::new().color(c.accent));
+                                }
+                            }
+                        });
+                });
+        });
+    }
+
+    fn modals(&mut self, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
+        let Some(modal) = &mut self.modal else { return };
+        let mut close = false;
+        let mut ok = false;
+        let resp = egui::Modal::new(egui::Id::unique("ws-modal")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            match modal {
+                Modal::NewEntry { dir, name, folder } => {
+                    ui.heading(if *folder { "New folder" } else { "New file" });
+                    let where_ = if dir.as_os_str().is_empty() { "the project root".into() } else { format!("{}/", dir.display()) };
+                    ui.label(RichText::new(format!("In {where_}")).color(c.dim));
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text(if *folder { "figures" } else { "chapter.tex" }).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    ok = enter && !name.trim().is_empty();
+                }
+                Modal::Rename { rel, name } => {
+                    ui.heading("Rename");
+                    ui.label(RichText::new(rel.display().to_string()).color(c.dim));
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    ui.label(RichText::new("To move it, type a path from the project root, e.g. figures/plot.png").small().color(c.faint));
+                    ok = enter && !name.trim().is_empty();
+                }
+                Modal::Delete { rel } => {
+                    ui.heading("Delete");
+                    ui.label(format!("Delete {}?", rel.display()));
+                    ui.label(RichText::new("You can get it back from History.").small().color(c.dim));
+                    ok = enter;
+                }
+                Modal::Commit { message } => {
+                    ui.heading("Commit a version");
+                    ui.label(RichText::new("Name this point in the history, e.g. \"Draft sent to supervisor\".").color(c.dim));
+                    let r = ui.add(egui::TextEdit::singleline(message).hint_text("Describe the version").desired_width(f32::INFINITY));
+                    r.request_focus();
+                    ok = enter;
+                }
+                Modal::Restore { short, when, .. } => {
+                    ui.heading("Restore this version?");
+                    ui.label(format!("The project will go back to version {short} from {when}."));
+                    ui.label(RichText::new("Nothing is lost: the current state is committed first, and the restore is recorded as a new version.").small().color(c.dim));
+                    ok = enter;
+                }
+                Modal::RenameProject { name } => {
+                    ui.heading("Rename project");
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    ok = enter && !name.trim().is_empty();
+                }
+                Modal::SaveTemplate { name, desc } => {
+                    ui.heading("Save as template");
+                    ui.label(RichText::new("New projects can start from a copy of this project's files.").color(c.dim));
+                    ui.label("Name");
+                    ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    ui.label("Description");
+                    ui.add(egui::TextEdit::multiline(desc).desired_rows(2).desired_width(f32::INFINITY));
+                }
+            }
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let label = match modal {
+                    Modal::Delete { .. } => "Delete",
+                    Modal::Restore { .. } => "Restore",
+                    Modal::Commit { .. } => "Commit",
+                    Modal::SaveTemplate { .. } => "Save template",
+                    Modal::NewEntry { .. } => "Create",
+                    _ => "Rename",
+                };
+                if ui.add(egui::Button::new(RichText::new(label).color(c.on_accent)).fill(c.accent)).clicked() {
+                    ok = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    close = true;
+                }
+            });
+        });
+        if resp.should_close() {
+            close = true;
+        }
+        if ok {
+            let modal = self.modal.take().unwrap();
+            self.apply_modal(ctx, modal, sh);
+        } else if close {
+            self.modal = None;
+            self.view.focus();
+        }
+    }
+
+    fn apply_modal(&mut self, ctx: &egui::Context, modal: Modal, sh: &mut Shared) {
+        match modal {
+            Modal::NewEntry { dir, name, folder } => {
+                let Some(rel) = util::safe_relative(&dir.join(name.trim()).to_string_lossy())
+                else {
+                    sh.toasts.error("That name is not allowed");
+                    return;
+                };
+                let path = self.files.join(&rel);
+                if path.exists() {
+                    sh.toasts.error(format!("{} already exists", rel.display()));
+                    return;
+                }
+                let r = if folder {
+                    std::fs::create_dir_all(&path)
+                } else {
+                    path.parent()
+                        .map(std::fs::create_dir_all)
+                        .transpose()
+                        .and_then(|_| std::fs::write(&path, ""))
+                };
+                match r {
+                    Ok(()) => {
+                        self.rescan();
+                        if folder {
+                            self.expanded.insert(rel.clone());
+                            self.selected_dir = rel;
+                        } else {
+                            self.open_file(ctx, &rel, None);
+                        }
+                    }
+                    Err(e) => sh
+                        .toasts
+                        .error(format!("Could not create {}: {e}", rel.display())),
+                }
+            }
+            Modal::Rename { rel, name } => {
+                // A plain name renames in place; a path with "/" is taken
+                // from the project root, which also moves the item.
+                let parent = rel.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                let n = name.trim();
+                let target = if n.contains('/') {
+                    n.trim_start_matches('/').to_string()
+                } else {
+                    parent.join(n).to_string_lossy().into_owned()
+                };
+                let Some(new_rel) = util::safe_relative(&target) else {
+                    sh.toasts.error("That name is not allowed");
+                    return;
+                };
+                if new_rel == rel {
+                    return;
+                }
+                let (from, to) = (self.files.join(&rel), self.files.join(&new_rel));
+                if to.exists() {
+                    sh.toasts
+                        .error(format!("{} already exists", new_rel.display()));
+                    return;
+                }
+                if new_rel.starts_with(&rel) {
+                    sh.toasts.error("A folder cannot be moved into itself");
+                    return;
+                }
+                self.snapshot(&format!("Snapshot before renaming {}", rel.display()));
+                if let Some(dir) = to.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                if let Err(e) = std::fs::rename(&from, &to) {
+                    sh.toasts.error(format!("Rename failed: {e}"));
+                    return;
+                }
+                // Re-key open documents under the new path.
+                let keys: Vec<PathBuf> = self.docs.keys().cloned().collect();
+                for k in keys {
+                    if let Ok(rest) = k.strip_prefix(&rel) {
+                        let nk = if rest.as_os_str().is_empty() {
+                            new_rel.clone()
+                        } else {
+                            new_rel.join(rest)
+                        };
+                        if let Some(d) = self.docs.remove(&k) {
+                            self.docs.insert(nk.clone(), d);
+                        }
+                        if self.current.as_ref() == Some(&k) {
+                            self.current = Some(nk);
+                        }
+                    }
+                }
+                let main = PathBuf::from(&self.project.meta.main_file);
+                if let Ok(rest) = main.strip_prefix(&rel) {
+                    let nm = if rest.as_os_str().is_empty() {
+                        new_rel.clone()
+                    } else {
+                        new_rel.join(rest)
+                    };
+                    self.project.meta.main_file = nm.to_string_lossy().into_owned();
+                    let _ = self.project.save_meta();
+                }
+                self.rescan();
+            }
+            Modal::Delete { rel } => {
+                let path = self.files.join(&rel);
+                if !path.starts_with(&self.files) || rel.as_os_str().is_empty() {
+                    return;
+                }
+                // Record the file in history before it goes away.
+                self.snapshot(&format!("Snapshot before deleting {}", rel.display()));
+                let r = if path.is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                match r {
+                    Ok(()) => {
+                        self.docs.retain(|k, _| !k.starts_with(&rel));
+                        if self.current.as_ref().is_some_and(|c| c.starts_with(&rel)) {
+                            self.current = None;
+                        }
+                        self.rescan();
+                        sh.toasts.info(format!("Deleted {}", rel.display()));
+                    }
+                    Err(e) => sh.toasts.error(format!("Delete failed: {e}")),
+                }
+            }
+            Modal::Commit { message } => {
+                let msg = if message.trim().is_empty() {
+                    format!(
+                        "Version of {}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M")
+                    )
+                } else {
+                    message.trim().to_string()
+                };
+                self.start_commit(GitOp::Manual, msg, None);
+            }
+            Modal::Restore { hash, short, .. } => {
+                self.start_commit(GitOp::Restore, String::new(), Some((hash, short)));
+            }
+            Modal::RenameProject { name } => {
+                self.project.meta.name = name.trim().to_string();
+                self.project.touch();
+                let _ = sh.jobs.send(JobMsg::ProjectsChanged);
+            }
+            Modal::SaveTemplate { name, desc } => {
+                let _ = self.save_all();
+                match sh.store.save_as_template(&self.project, &name, &desc) {
+                    Ok(t) => sh
+                        .toasts
+                        .success(format!("Saved template \"{}\"", t.meta.name)),
+                    Err(e) => sh.toasts.error(format!("Could not save template: {e}")),
+                }
+            }
+        }
+        self.view.focus();
+    }
+}

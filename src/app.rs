@@ -1,0 +1,450 @@
+//! The application shell: screens, theme tracking, toasts, background jobs.
+
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+
+use crate::config::{Engine, Settings};
+use crate::project::Store;
+use crate::theme::{self, Colors, DesktopLook};
+use crate::workspace::{Workspace, WsAction};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct Toast {
+    pub text: String,
+    pub kind: ToastKind,
+    pub path: Option<PathBuf>,
+    pub born: Instant,
+}
+
+#[derive(Default)]
+pub struct Toasts(pub Vec<Toast>);
+
+impl Toasts {
+    pub fn info(&mut self, t: impl Into<String>) {
+        self.push(t, ToastKind::Info, None);
+    }
+    pub fn success(&mut self, t: impl Into<String>) {
+        self.push(t, ToastKind::Success, None);
+    }
+    pub fn error(&mut self, t: impl Into<String>) {
+        self.push(t, ToastKind::Error, None);
+    }
+    pub fn push(&mut self, t: impl Into<String>, kind: ToastKind, path: Option<PathBuf>) {
+        self.0.push(Toast {
+            text: t.into(),
+            kind,
+            path,
+            born: Instant::now(),
+        });
+        if self.0.len() > 5 {
+            self.0.remove(0);
+        }
+    }
+}
+
+/// Results of work done on background threads.
+pub enum JobMsg {
+    Toast(String, ToastKind, Option<PathBuf>),
+    ProjectsChanged,
+}
+
+pub struct Shared<'a> {
+    pub colors: &'a Colors,
+    pub look: &'a DesktopLook,
+    pub settings: &'a mut Settings,
+    pub settings_changed: bool,
+    pub store: &'a Store,
+    pub toasts: &'a mut Toasts,
+    pub jobs: &'a Sender<JobMsg>,
+    pub show_settings: &'a mut bool,
+}
+
+pub struct OmatexApp {
+    pub store: Store,
+    pub settings: Settings,
+    pub look: DesktopLook,
+    pub colors: Colors,
+    theme_rx: Receiver<DesktopLook>,
+    pub toasts: Toasts,
+    pub jobs_tx: Sender<JobMsg>,
+    jobs_rx: Receiver<JobMsg>,
+    pub home: crate::home::HomeState,
+    pub ws: Option<Workspace>,
+    pub show_settings: bool,
+    title: String,
+    pub startup_error: Option<String>,
+}
+
+impl OmatexApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, open_project: Option<String>) -> Self {
+        let look = theme::read_look();
+        let colors = Colors::from_palette(&look.palette);
+        theme::install_fonts(&cc.egui_ctx, &look);
+        cc.egui_ctx.set_theme(if colors.light {
+            egui::Theme::Light
+        } else {
+            egui::Theme::Dark
+        });
+        theme::apply_style(&cc.egui_ctx, &look, &colors);
+        let theme_rx = theme::watch(cc.egui_ctx.clone());
+        let (jobs_tx, jobs_rx) = channel();
+        let mut startup_error = None;
+        let store = match Store::open(crate::config::data_dir()) {
+            Ok(s) => s,
+            Err(e) => {
+                startup_error = Some(e.clone());
+                Store::open(std::env::temp_dir().join("omatex")).expect("temporary store")
+            }
+        };
+        if !crate::git::available() {
+            startup_error =
+                Some("git was not found. Version history needs it: omarchy pkg add git".into());
+        }
+        let settings = Settings::load();
+        let mut app = Self {
+            home: crate::home::HomeState::new(&store),
+            store,
+            settings,
+            look,
+            colors,
+            theme_rx,
+            toasts: Toasts::default(),
+            jobs_tx,
+            jobs_rx,
+            ws: None,
+            show_settings: false,
+            title: String::new(),
+            startup_error,
+        };
+        if let Some(id) = open_project {
+            let found = app
+                .store
+                .list()
+                .into_iter()
+                .find(|p| p.id == id || p.meta.name.eq_ignore_ascii_case(&id));
+            match found {
+                Some(p) => app.open_project(&cc.egui_ctx, p.id),
+                None => app.toasts.error(format!("No project called \"{id}\"")),
+            }
+        }
+        app
+    }
+
+    pub fn open_project(&mut self, ctx: &egui::Context, id: String) {
+        if let Some(mut ws) = self.ws.take() {
+            ws.close(&self.settings);
+        }
+        match self.store.get(&id) {
+            Some(mut p) => {
+                p.touch();
+                match Workspace::open(ctx, p, &self.settings, &self.colors) {
+                    Ok(ws) => self.ws = Some(ws),
+                    Err(e) => self.toasts.error(e),
+                }
+            }
+            None => self.toasts.error("That project no longer exists"),
+        }
+        self.home.reload(&self.store);
+    }
+
+    fn poll_theme(&mut self, ctx: &egui::Context) {
+        let mut latest = None;
+        while let Ok(look) = self.theme_rx.try_recv() {
+            latest = Some(look);
+        }
+        if let Some(look) = latest {
+            let font_changed = look.font_file != self.look.font_file;
+            let theme_changed = look.theme_name != self.look.theme_name;
+            self.colors = Colors::from_palette(&look.palette);
+            if font_changed {
+                theme::install_fonts(ctx, &look);
+            }
+            ctx.set_theme(if self.colors.light {
+                egui::Theme::Light
+            } else {
+                egui::Theme::Dark
+            });
+            theme::apply_style(ctx, &look, &self.colors);
+            if theme_changed {
+                self.toasts
+                    .info(format!("Theme changed to {}", look.theme_name));
+            }
+            self.look = look;
+            if let Some(ws) = &mut self.ws {
+                ws.on_theme_changed(&self.settings, &self.colors);
+            }
+        }
+    }
+
+    fn poll_jobs(&mut self) {
+        while let Ok(msg) = self.jobs_rx.try_recv() {
+            match msg {
+                JobMsg::Toast(t, k, p) => self.toasts.push(t, k, p),
+                JobMsg::ProjectsChanged => self.home.reload(&self.store),
+            }
+        }
+    }
+
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        self.toasts.0.retain(|t| {
+            t.born.elapsed() < Duration::from_secs(if t.kind == ToastKind::Error { 9 } else { 5 })
+        });
+        if self.toasts.0.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+        let c = self.colors.clone();
+        let mut remove = None;
+        egui::Area::new(egui::Id::unique("toasts"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -40.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                ui.set_max_width(520.0);
+                // Stack toasts flush against the right edge.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    for (i, t) in self.toasts.0.iter().enumerate() {
+                        let edge = match t.kind {
+                            ToastKind::Info => c.accent,
+                            ToastKind::Success => c.success,
+                            ToastKind::Error => c.error,
+                        };
+                        egui::Frame::new()
+                            .fill(c.panel)
+                            .stroke(egui::Stroke::new(1.0, edge))
+                            .inner_margin(egui::Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&t.text).color(c.fg));
+                                    if let Some(p) = &t.path {
+                                        if ui.small_button("Show").clicked() {
+                                            let dir = if p.is_dir() {
+                                                p.clone()
+                                            } else {
+                                                p.parent()
+                                                    .map(|d| d.to_path_buf())
+                                                    .unwrap_or_else(|| p.clone())
+                                            };
+                                            crate::util::open_external(&dir);
+                                        }
+                                        if p.is_file() && ui.small_button("Open").clicked() {
+                                            crate::util::open_external(p);
+                                        }
+                                    }
+                                    if ui.small_button("✖").clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+        if let Some(i) = remove {
+            self.toasts.0.remove(i);
+        }
+    }
+
+    fn settings_ui(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let c = self.colors.clone();
+        egui::Window::new("Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                let s = &mut self.settings;
+                ui.label(RichText::new("History").strong().color(c.accent));
+                changed |= ui
+                    .checkbox(&mut s.autocommit, "Commit changes to git automatically")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(s.autocommit, |ui| {
+                        ui.label("Every");
+                        let mut mins = s.autocommit_secs as f32 / 60.0;
+                        let r = ui.add(
+                            egui::Slider::new(&mut mins, 0.25..=30.0)
+                                .logarithmic(true)
+                                .suffix(" min")
+                                .max_decimals(2),
+                        );
+                        if r.changed() {
+                            s.autocommit_secs = ((mins * 60.0).round() as u64).clamp(10, 1800);
+                            changed = true;
+                        }
+                    });
+                });
+                ui.label(
+                    RichText::new("A commit is only made when something changed.")
+                        .small()
+                        .color(c.dim),
+                );
+                ui.add_space(8.0);
+                ui.label(RichText::new("Compiling").strong().color(c.accent));
+                changed |= ui
+                    .checkbox(&mut s.auto_compile, "Recompile automatically while typing")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Default compiler for new projects");
+                    egui::ComboBox::from_id_salt("default-engine")
+                        .selected_text(s.default_engine.label())
+                        .show_ui(ui, |ui| {
+                            for e in Engine::ALL {
+                                changed |= ui
+                                    .selectable_value(&mut s.default_engine, e, e.label())
+                                    .changed();
+                            }
+                        });
+                });
+                changed |= ui
+                    .checkbox(
+                        &mut s.pdf_theme_colors,
+                        "Show the PDF in the Omarchy theme's colors",
+                    )
+                    .changed();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Editor").strong().color(c.accent));
+                ui.horizontal(|ui| {
+                    ui.label("Font size");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut s.editor_font_size, 9.0..=32.0).step_by(0.5))
+                        .changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Indent width");
+                    changed |= ui
+                        .add(egui::Slider::new(&mut s.shiftwidth, 1..=8))
+                        .changed();
+                });
+                changed |= ui
+                    .checkbox(&mut s.relative_number, "Relative line numbers")
+                    .changed();
+                changed |= ui.checkbox(&mut s.wrap, "Wrap long lines").changed();
+                changed |= ui
+                    .checkbox(
+                        &mut s.clipboard_unnamedplus,
+                        "Yank and put use the system clipboard (unnamedplus)",
+                    )
+                    .changed();
+                ui.add_space(8.0);
+                ui.label(RichText::new("Omarchy").strong().color(c.accent));
+                ui.label(format!(
+                    "Theme: {}  ·  Font: {}  ·  Text size: {}",
+                    self.look.theme_name, self.look.font_family, self.look.base_size
+                ));
+                ui.label(
+                    RichText::new("OmaTeX follows the Omarchy theme, font and text size live.")
+                        .small()
+                        .color(c.dim),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!(
+                        "Projects are stored in {}",
+                        self.store.root().display()
+                    ))
+                    .small()
+                    .color(c.dim),
+                );
+            });
+        if changed {
+            if let Err(e) = self.settings.save() {
+                self.toasts.error(format!("Could not save settings: {e}"));
+            }
+            if let Some(ws) = &mut self.ws {
+                ws.on_settings_changed(&self.settings, &self.colors);
+            }
+        }
+        if !open {
+            self.show_settings = false;
+        }
+    }
+}
+
+impl eframe::App for OmatexApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_theme(&ctx);
+        self.poll_jobs();
+        if let Some(e) = self.startup_error.take() {
+            self.toasts.error(e);
+        }
+
+        let title = match &self.ws {
+            Some(ws) => format!("{} — OmaTeX", ws.project.meta.name),
+            None => "OmaTeX".to_string(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+
+        // Closing the window: save everything and record a final commit.
+        if ctx.input(|i| i.viewport().close_requested())
+            && let Some(ws) = &mut self.ws
+        {
+            ws.close(&self.settings);
+        }
+
+        let mut action = WsAction::None;
+        {
+            let mut shared = Shared {
+                colors: &self.colors,
+                look: &self.look,
+                settings: &mut self.settings,
+                settings_changed: false,
+                store: &self.store,
+                toasts: &mut self.toasts,
+                jobs: &self.jobs_tx,
+                show_settings: &mut self.show_settings,
+            };
+            match &mut self.ws {
+                Some(ws) => action = ws.ui(ui, &mut shared),
+                None => {
+                    if let Some(id) = crate::home::home_ui(&mut self.home, ui, &mut shared) {
+                        action = WsAction::Open(id);
+                    }
+                }
+            }
+            if shared.settings_changed {
+                let _ = self.settings.save();
+            }
+        }
+        match action {
+            WsAction::None => {}
+            WsAction::Home => {
+                if let Some(mut ws) = self.ws.take() {
+                    ws.close(&self.settings);
+                }
+                self.home.reload(&self.store);
+            }
+            WsAction::Open(id) => self.open_project(&ctx, id),
+        }
+        self.settings_ui(&ctx);
+        self.toasts_ui(&ctx);
+        let _ = Color32::TRANSPARENT;
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(ws) = &mut self.ws {
+            ws.close(&self.settings);
+        }
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        self.colors.bg.to_normalized_gamma_f32()
+    }
+}
