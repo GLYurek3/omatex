@@ -414,10 +414,8 @@ fn close(stack: &mut Vec<Frame>, t: &Tok) {
                 stack.truncate(i);
             }
         }
-        Kind::MathClose(c) => {
-            if stack.last().is_some_and(|f| f.kind == FrameKind::Math(c)) {
-                stack.pop();
-            }
+        Kind::MathClose(c) if stack.last().is_some_and(|f| f.kind == FrameKind::Math(c)) => {
+            stack.pop();
         }
         _ => {}
     }

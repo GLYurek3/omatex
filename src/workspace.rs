@@ -11,6 +11,7 @@ use crate::app::{JobMsg, Shared, ToastKind};
 use crate::compile::{self, CompileResult, Level, StopHandle};
 use crate::config::{Engine, Settings};
 use crate::editor::buffer::{Buffer, Pos};
+use crate::editor::complete::ProjectIndex;
 use crate::editor::view::EditorView;
 use crate::editor::vim::{Effect, Mode, Vim};
 use crate::git::{self, Commit};
@@ -107,6 +108,12 @@ pub struct Workspace {
     files: PathBuf,
     tree: Vec<Node>,
     tree_at: Instant,
+    /// Files seen by the last tree scan, to notice added or removed files.
+    tree_files: Vec<PathBuf>,
+    /// The completion index being rebuilt in the background.
+    index_rx: Option<Receiver<ProjectIndex>>,
+    /// Something changed while the index was being rebuilt.
+    index_stale: bool,
     expanded: HashSet<PathBuf>,
     selected_dir: PathBuf,
     docs: HashMap<PathBuf, Doc>,
@@ -227,6 +234,9 @@ impl Workspace {
             files: files.clone(),
             tree,
             tree_at: Instant::now(),
+            tree_files: Vec::new(),
+            index_rx: None,
+            index_stale: false,
             expanded: HashSet::new(),
             selected_dir: PathBuf::new(),
             docs: HashMap::new(),
@@ -279,6 +289,7 @@ impl Workspace {
             ws.pdf.load(&pdf);
         }
         ws.refresh_last_commit();
+        ws.refresh_index();
         ws.start_compile();
         Ok(ws)
     }
@@ -288,6 +299,8 @@ impl Workspace {
         self.vim.opts.wrap = s.wrap;
         self.vim.opts.shiftwidth = s.shiftwidth;
         self.vim.opts.unnamedplus = s.clipboard_unnamedplus;
+        self.vim.opts.autopairs = s.autopairs;
+        self.vim.opts.complete = s.tab_complete;
         self.pdf.set_tint(s.pdf_theme_colors.then_some(Tint {
             paper: c.bg,
             ink: c.fg,
@@ -333,6 +346,7 @@ impl Workspace {
 
     fn open_file(&mut self, ctx: &egui::Context, rel: &Path, line: Option<usize>) {
         let rel = rel.to_path_buf();
+        self.vim.close_completion();
         let path = self.files.join(&rel);
         if !path.is_file() {
             return;
@@ -444,6 +458,9 @@ impl Workspace {
     }
 
     fn save_all(&mut self) -> Result<(), String> {
+        if self.any_dirty() {
+            self.refresh_index();
+        }
         let mut err = None;
         for (rel, doc) in self.docs.iter_mut() {
             if let Err(e) = Self::write_doc(&self.files, rel, doc) {
@@ -559,6 +576,44 @@ impl Workspace {
     fn rescan(&mut self) {
         self.tree = scan(&self.files, Path::new(""));
         self.tree_at = Instant::now();
+        let mut files = Vec::new();
+        all_files(&self.tree, &mut files);
+        if files != self.tree_files {
+            self.tree_files = files;
+            self.refresh_index();
+        }
+    }
+
+    /// Rebuild the completion index (labels, citations, files...) in the
+    /// background.
+    fn refresh_index(&mut self) {
+        if self.index_rx.is_some() {
+            self.index_stale = true;
+            return;
+        }
+        let (tx, rx) = channel();
+        let root = self.files.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(ProjectIndex::scan(&root));
+        });
+        self.index_rx = Some(rx);
+    }
+
+    fn poll_index(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.index_rx else { return };
+        match rx.try_recv() {
+            Ok(ix) => {
+                self.vim.index = std::rc::Rc::new(ix);
+                self.index_rx = None;
+                if std::mem::take(&mut self.index_stale) {
+                    self.refresh_index();
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.index_rx = None,
+        }
     }
 
     // ------------------------------------------------------------------ compile
@@ -867,6 +922,7 @@ impl Workspace {
         self.poll_compile(&ctx);
         self.poll_git(&ctx, sh);
         self.poll_history();
+        self.poll_index(&ctx);
         if let Some(rx) = &self.upload_rx
             && let Ok(paths) = rx.try_recv()
         {

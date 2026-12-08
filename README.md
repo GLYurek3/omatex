@@ -61,7 +61,7 @@ The editor uses its own Vim engine. It supports:
 - **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V gv`.
 - **Scrolling:** `Ctrl-d/u/f/b/e/y`, `zz zt zb`.
 - **Quitting:** `ZZ ZQ`.
-- **Insert mode:** autoindent, plus `Ctrl-w`, `Ctrl-u`, `Ctrl-t` and `Ctrl-d`.
+- **Insert mode:** autoindent, plus `Ctrl-w`, `Ctrl-u`, `Ctrl-t` and `Ctrl-d` (also `Shift+Tab`). Tab completes and brackets close themselves; see [Completion and brackets](#completion-and-brackets).
 - **Ex commands:**
   - Ranges: `%`, `.`, `$`, numbers and `'<,'>`.
   - `:w`, `:q`, `:wq`, `:x`. Quitting goes back to the project list.
@@ -69,11 +69,43 @@ The editor uses its own Vim engine. It supports:
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
-  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls` (each with a `no…` form) and `sw=N`.
+  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), each with a `no…` form, and `sw=N`.
 - **Clipboard:**
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
   - `Ctrl+Shift+V` pastes.
   - `Ctrl+C` in visual mode copies.
+
+## Completion and brackets
+
+In insert mode, **Tab** completes what you are typing:
+
+| You type | Tab offers |
+|---|---|
+| `\sec` | Commands: about 450 common ones plus those defined in your project (`\newcommand`, `\DeclareMathOperator`...). Commands that take an argument get `{}` with the cursor inside. |
+| `\begin{ite` | Environments. The matching `\end{itemize}` is added with the cursor inside (and `\item` for lists) unless an `\end` is already waiting below. |
+| `\end{` | The environment that is still open comes first. |
+| `\ref{`, `\eqref{`, `\cref{`... | Every `\label` in the project. |
+| `\cite{`, `\citep{`, `\parencite{`... | Keys from the project's `.bib` files, with their titles. After a comma it completes the next key. |
+| `\input{`, `\include{`, `\includegraphics{`, `\bibliography{`... | Project files of the right type. |
+| `\usepackage{`, `\documentclass{` | Common packages and classes, and `.sty`/`.cls` files in the project. |
+| a word | Longer words from the open file. |
+
+With one match it is inserted at once; with several a menu opens:
+- **Tab** / **↓** / `Ctrl-n` go down, **Shift+Tab** / **↑** / `Ctrl-p` go up.
+- **Enter** accepts. Clicking an item also accepts it.
+- Typing narrows the list.
+- `Ctrl-e` closes the menu. **Esc** closes it and leaves insert mode.
+
+When there is nothing to complete (at the start of a line, after a space) Tab indents as usual. `Ctrl-n` always completes. A completion is one step for `u`, and `.` repeats it.
+
+**Brackets close themselves:**
+- **Pairs:** `(`, `[` and `{` insert `)`, `]` and `}` with the cursor between. After a backslash you get the LaTeX pairs: `\(` `\)`, `\[` `\]` and `\{` `\}`.
+- **Typing the closer** steps over the one that is already there, so typing `\frac{a}{b}` gives exactly that.
+- **Backspace** in an empty pair deletes both halves.
+- **Enter** between a pair puts the closer on its own line, with an indented line for the cursor.
+- **When no pair is added:** before a word, or when the line already has more closing brackets than opening ones.
+
+Both can be switched off in Settings (or with `:set noap`).
 
 ## Formatter
 

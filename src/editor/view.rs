@@ -42,6 +42,8 @@ pub struct EditorView {
     pub view_rows: usize,
     /// Compile diagnostics by line: (is_error, message).
     pub marks: std::collections::BTreeMap<usize, (bool, String)>,
+    /// First visible item of the completion menu.
+    menu_top: usize,
 }
 
 pub struct EditorOutput {
@@ -64,6 +66,7 @@ impl EditorView {
             dragging_scrollbar: false,
             view_rows: 40,
             marks: Default::default(),
+            menu_top: 0,
         }
     }
 
@@ -136,7 +139,8 @@ impl EditorView {
                         K::Escape => Some(Key::Esc),
                         K::Enter => Some(Key::Enter),
                         K::Backspace => Some(Key::Backspace),
-                        K::Tab if !modifiers.shift => Some(Key::Tab),
+                        K::Tab if modifiers.shift => Some(Key::BackTab),
+                        K::Tab => Some(Key::Tab),
                         K::Delete => Some(Key::Delete),
                         K::ArrowLeft => Some(Key::Left),
                         K::ArrowRight => Some(Key::Right),
@@ -507,6 +511,8 @@ impl EditorView {
         let search_re = vim.highlight_regex();
         let last_row = (first_row + view_rows + 2).min(total_rows);
         let cursor_line = vim.cursor.line;
+        // Where the cursor was drawn (left edge, row top), for the menu.
+        let mut cursor_xy: Option<(f32, f32)> = None;
         let mut row = first_row;
         while row < last_row {
             let (line, seg) = self.line_of_row(row);
@@ -665,6 +671,7 @@ impl EditorView {
             if on_this_row && mode != Mode::Command {
                 let idx = cur.col - s;
                 let x = text_x0 + Self::x_of(&galley, idx.min(e - s));
+                cursor_xy = Some((x, y));
                 let ch = buf.char_at(cur);
                 let w = ch
                     .map(|ch| {
@@ -752,6 +759,13 @@ impl EditorView {
             };
             painter.rect_filled(thumb, 3.0, col);
         }
+        if let (Some(menu), Some((cx, cy))) = (vim.completion(), cursor_xy)
+            && focused
+            && active
+        {
+            let menu = menu.clone();
+            self.completion_menu(ui, buf, vim, &menu, c, &font, rect, (cx, cy), row_h, char_w);
+        }
         if !focused && active {
             // Thin top border to hint the editor can be focused.
             painter.line_segment(
@@ -760,6 +774,164 @@ impl EditorView {
             );
         }
         out
+    }
+}
+
+impl EditorView {
+    /// Draw the completion menu below the cursor (above it when there is no
+    /// room) and let the mouse pick an item.
+    #[allow(clippy::too_many_arguments)]
+    fn completion_menu(
+        &mut self,
+        ui: &mut egui::Ui,
+        buf: &mut Buffer,
+        vim: &mut Vim,
+        menu: &crate::editor::vim::Completion,
+        c: &Colors,
+        font: &FontId,
+        rect: Rect,
+        (cx, cy): (f32, f32),
+        row_h: f32,
+        char_w: f32,
+    ) {
+        const ROWS: usize = 10;
+        let n = menu.items.len();
+        if n == 0 {
+            return;
+        }
+        let shown = n.min(ROWS);
+        if menu.selected < self.menu_top {
+            self.menu_top = menu.selected;
+        } else if menu.selected >= self.menu_top + shown {
+            self.menu_top = menu.selected + 1 - shown;
+        }
+        self.menu_top = self.menu_top.min(n - shown);
+        let items = &menu.items[self.menu_top..self.menu_top + shown];
+
+        let detail_of = |it: &crate::editor::complete::Item| -> String {
+            let d: String = it.detail.chars().take(40).collect();
+            if it.detail.chars().count() > 40 {
+                format!("{d}…")
+            } else {
+                d
+            }
+        };
+        let pad = char_w * 0.8;
+        let label_cols = items
+            .iter()
+            .map(|it| it.text.chars().count() + if it.arg { 2 } else { 0 })
+            .max()
+            .unwrap_or(0);
+        let detail_cols = items
+            .iter()
+            .map(|it| detail_of(it).chars().count())
+            .max()
+            .unwrap_or(0);
+        let gap = if detail_cols > 0 { 3 } else { 0 };
+        let footer = n > shown;
+        let footer_text = format!("{} of {n}  ·  Tab next  ·  Enter accept", menu.selected + 1);
+        let footer_w = if footer {
+            footer_text.chars().count() as f32 * char_w * 0.75 + pad * 2.0
+        } else {
+            0.0
+        };
+        let width = ((label_cols + gap + detail_cols) as f32 * char_w + pad * 2.0)
+            .max(char_w * 16.0)
+            .max(footer_w)
+            .min(rect.width() - 8.0);
+        let height = (shown as f32 + if footer { 0.8 } else { 0.0 }) * row_h + 6.0;
+
+        // Line the item text up with the text being completed.
+        let back = vim.cursor.col.saturating_sub(menu.start.col) as f32 * char_w;
+        let mut x = cx - back - pad;
+        x = x.min(rect.right() - width - 4.0).max(rect.left() + 4.0);
+        let below = cy + row_h + 2.0;
+        let y = if below + height <= rect.bottom() || cy - height - 2.0 < rect.top() {
+            below
+        } else {
+            cy - height - 2.0
+        };
+        let frame = Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            frame.translate(egui::vec2(2.0, 3.0)),
+            4.0,
+            Color32::from_black_alpha(60),
+        );
+        painter.rect_filled(frame, 4.0, c.deep);
+        painter.rect_stroke(
+            frame,
+            4.0,
+            Stroke::new(1.0, c.border),
+            egui::StrokeKind::Inside,
+        );
+
+        let mut clicked = None;
+        for (k, it) in items.iter().enumerate() {
+            let i = self.menu_top + k;
+            let r = Rect::from_min_size(
+                egui::pos2(frame.left() + 3.0, frame.top() + 3.0 + k as f32 * row_h),
+                egui::vec2(frame.width() - 6.0, row_h),
+            );
+            let resp = ui.interact(r, self.id.with(("completion", k)), Sense::click());
+            let selected = i == menu.selected;
+            if selected {
+                painter.rect_filled(r, 3.0, c.accent);
+            } else if resp.hovered() {
+                painter.rect_filled(r, 3.0, c.raised);
+            }
+            if resp.clicked() {
+                clicked = Some(i);
+            }
+            let (fg, dim) = if selected {
+                (c.on_accent, c.on_accent)
+            } else {
+                (c.fg, c.dim)
+            };
+            let ty = r.center().y;
+            let label = painter.text(
+                egui::pos2(r.left() + pad - 3.0, ty),
+                egui::Align2::LEFT_CENTER,
+                &it.text,
+                font.clone(),
+                fg,
+            );
+            if it.arg {
+                painter.text(
+                    egui::pos2(label.right(), ty),
+                    egui::Align2::LEFT_CENTER,
+                    "{}",
+                    font.clone(),
+                    dim,
+                );
+            }
+            let detail = detail_of(it);
+            if !detail.is_empty() {
+                painter.text(
+                    egui::pos2(r.right() - pad + 3.0, ty),
+                    egui::Align2::RIGHT_CENTER,
+                    detail,
+                    FontId::monospace(font.size * 0.85),
+                    dim,
+                );
+            }
+        }
+        if footer {
+            painter.text(
+                egui::pos2(frame.center().x, frame.bottom() - row_h * 0.4 - 2.0),
+                egui::Align2::CENTER_CENTER,
+                footer_text,
+                FontId::monospace(font.size * 0.75),
+                c.faint,
+            );
+        }
+        if let Some(i) = clicked {
+            vim.completion_select(i);
+            vim.completion_accept(buf);
+            self.request_focus = true;
+            ui.ctx().request_repaint();
+        }
     }
 }
 

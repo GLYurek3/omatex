@@ -93,6 +93,10 @@ pub struct Settings {
     pub default_engine: Engine,
     /// Format the open TeX file when saving with `:w` or Ctrl+S.
     pub format_on_save: bool,
+    /// Typing ( [ { also inserts the closing bracket.
+    pub autopairs: bool,
+    /// Tab completes commands, environments, labels, citations and files.
+    pub tab_complete: bool,
 }
 
 impl Default for Settings {
@@ -109,6 +113,8 @@ impl Default for Settings {
             pdf_theme_colors: false,
             default_engine: Engine::Pdflatex,
             format_on_save: false,
+            autopairs: true,
+            tab_complete: true,
         }
     }
 }

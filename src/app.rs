@@ -334,6 +334,18 @@ impl OmatexApp {
                     .changed();
                 changed |= ui.checkbox(&mut s.wrap, "Wrap long lines").changed();
                 changed |= ui
+                    .checkbox(&mut s.autopairs, "Close brackets automatically: ( [ {")
+                    .changed();
+                changed |= ui
+                    .checkbox(
+                        &mut s.tab_complete,
+                        "Tab completes commands, environments, labels and citations",
+                    )
+                    .on_hover_text(
+                        "With nothing to complete, Tab indents as usual. Ctrl+N always completes.",
+                    )
+                    .changed();
+                changed |= ui
                     .checkbox(
                         &mut s.format_on_save,
                         "Format TeX files when saving (:w or Ctrl+S)",

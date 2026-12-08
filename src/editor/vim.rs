@@ -9,7 +9,19 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use super::buffer::{Buffer, Pos, wrap_starts};
+use super::complete::{self, Item, Kind as CompKind, ProjectIndex};
 use super::format::{FormatOptions, format_lines};
+use super::pairs;
+
+/// The completion menu shown in insert mode.
+#[derive(Clone, Debug)]
+pub struct Completion {
+    pub items: Vec<Item>,
+    pub selected: usize,
+    /// Where the completed text starts.
+    pub start: Pos,
+    kind: CompKind,
+}
 
 const NOT_TEX: &str = "Only TeX files (.tex, .sty, .cls, ...) can be formatted";
 
@@ -31,6 +43,18 @@ pub enum Key {
     PageUp,
     PageDown,
     Paste(String),
+    /// Shift+Tab.
+    BackTab,
+    /// An accepted completion, recorded so that `.` and counts repeat it:
+    /// delete `remove_before` characters before the cursor and
+    /// `remove_after` after it, then insert `before` + `after` with the
+    /// cursor between them.
+    Complete {
+        remove_before: usize,
+        remove_after: usize,
+        before: String,
+        after: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,6 +102,10 @@ pub struct Opts {
     pub wrap: bool,
     /// Unnamed register is the system clipboard (like `clipboard=unnamedplus`).
     pub unnamedplus: bool,
+    /// Typing `(`, `[` or `{` also inserts the closing bracket.
+    pub autopairs: bool,
+    /// Tab completes commands, environments, labels, citations and files.
+    pub complete: bool,
 }
 
 impl Default for Opts {
@@ -89,6 +117,8 @@ impl Default for Opts {
             number: true,
             wrap: true,
             unnamedplus: true,
+            autopairs: true,
+            complete: true,
         }
     }
 }
@@ -262,6 +292,9 @@ pub struct Vim {
     recording: Option<Vec<Key>>,
     replaying: bool,
     insert: InsertSession,
+    completion: Option<Completion>,
+    /// Labels, citations, files and definitions of the project, for Tab.
+    pub index: std::rc::Rc<ProjectIndex>,
     marks: HashMap<char, Pos>,
     top_line: usize,
     view_rows: usize,
@@ -1023,6 +1056,8 @@ impl Vim {
             recording: None,
             replaying: false,
             insert: InsertSession::default(),
+            completion: None,
+            index: Default::default(),
             marks: HashMap::new(),
             top_line: 0,
             view_rows: 40,
@@ -1134,6 +1169,7 @@ impl Vim {
 
     pub fn click(&mut self, buf: &Buffer, p: Pos) {
         self.pending.clear();
+        self.completion = None;
         if matches!(self.mode, Mode::Visual | Mode::VisualLine | Mode::Command) {
             if self.mode == Mode::Command {
                 self.cmdline.clear();
@@ -1851,6 +1887,15 @@ impl Vim {
         }
     }
 
+    /// One level of indentation as text.
+    fn indent_unit(&self) -> String {
+        if self.opts.expandtab {
+            " ".repeat(self.opts.shiftwidth.max(1))
+        } else {
+            "\t".into()
+        }
+    }
+
     // ------------------------------------------------------------ formatting
 
     fn format_options(&self, collapse_blank_lines: bool) -> FormatOptions {
@@ -2556,6 +2601,59 @@ impl Vim {
     // ------------------------------------------------------------ insert mode
 
     fn insert_key(&mut self, buf: &mut Buffer, key: Key) {
+        // Keys that drive an open completion menu.
+        let mut refresh = false;
+        if let Some(menu) = &mut self.completion {
+            let n = menu.items.len().max(1);
+            match key {
+                Key::Tab | Key::Down | Key::Ctrl('n') => {
+                    menu.selected = (menu.selected + 1) % n;
+                    return;
+                }
+                Key::BackTab | Key::Up | Key::Ctrl('p') => {
+                    menu.selected = (menu.selected + n - 1) % n;
+                    return;
+                }
+                Key::PageDown => {
+                    menu.selected = (menu.selected + 8).min(n - 1);
+                    return;
+                }
+                Key::PageUp => {
+                    menu.selected = menu.selected.saturating_sub(8);
+                    return;
+                }
+                Key::Enter | Key::Ctrl('y') => {
+                    self.accept_completion(buf);
+                    return;
+                }
+                Key::Ctrl('e') => {
+                    self.completion = None;
+                    return;
+                }
+                // Typing narrows the list.
+                Key::Char(_) | Key::Backspace | Key::Ctrl('h') => refresh = true,
+                // Anything else (Esc, arrows, Ctrl-w...) closes the menu and
+                // then does what it normally does.
+                _ => self.completion = None,
+            }
+        }
+        // Tab (and Ctrl-n / Ctrl-p, as in Vim) starts completing. Repeats
+        // (`.` and counts) replay the accepted text instead.
+        if self.mode == Mode::Insert && !self.replaying && self.completion.is_none() {
+            let started = match key {
+                Key::Tab if self.opts.complete => self.open_completion(buf, true),
+                Key::Ctrl('n') | Key::Ctrl('p') => {
+                    if !self.open_completion(buf, true) {
+                        self.set_message("No completions here", false);
+                    }
+                    true
+                }
+                _ => false,
+            };
+            if started {
+                return;
+            }
+        }
         if let Some(rec) = &mut self.recording {
             rec.push(key.clone());
         }
@@ -2620,7 +2718,181 @@ impl Vim {
             other => {
                 self.insert.keys.push(other.clone());
                 self.insert_edit(buf, other);
+                if refresh {
+                    self.refresh_completion(buf);
+                }
             }
+        }
+    }
+
+    // ------------------------------------------------------------ completion
+
+    /// The open completion menu, if any.
+    pub fn completion(&self) -> Option<&Completion> {
+        self.completion
+            .as_ref()
+            .filter(|_| self.mode == Mode::Insert)
+    }
+
+    pub fn close_completion(&mut self) {
+        self.completion = None;
+    }
+
+    /// Select a menu item (mouse hover or click).
+    pub fn completion_select(&mut self, i: usize) {
+        if let Some(m) = &mut self.completion
+            && i < m.items.len()
+        {
+            m.selected = i;
+        }
+    }
+
+    /// Accept the selected menu item (mouse click).
+    pub fn completion_accept(&mut self, buf: &mut Buffer) {
+        if self.mode == Mode::Insert {
+            self.accept_completion(buf);
+        }
+    }
+
+    /// Start completing at the cursor. With `explicit` (Tab), a single
+    /// match is accepted at once and a lack of matches is reported. Returns
+    /// false when there is nothing to complete here, so Tab can indent.
+    fn open_completion(&mut self, buf: &mut Buffer, explicit: bool) -> bool {
+        let c = buf.clamp(self.cursor, true);
+        let Some(ctx) = complete::context(buf.line(c.line), c.col) else {
+            return false;
+        };
+        let items = complete::candidates(&ctx, buf, c.line, &self.index);
+        if items.is_empty() {
+            if ctx.kind == CompKind::Word {
+                return false;
+            }
+            if explicit {
+                let what = if ctx.prefix.is_empty() {
+                    "here".to_string()
+                } else {
+                    format!("for {}", ctx.prefix)
+                };
+                self.set_message(format!("No completions {what}"), false);
+            }
+            return true;
+        }
+        let single = items.len() == 1;
+        self.completion = Some(Completion {
+            items,
+            selected: 0,
+            start: Pos::new(c.line, ctx.start),
+            kind: ctx.kind,
+        });
+        if explicit && single {
+            self.accept_completion(buf);
+        }
+        true
+    }
+
+    /// Recompute the menu after typing; close it when the text no longer
+    /// matches anything.
+    fn refresh_completion(&mut self, buf: &Buffer) {
+        let Some(menu) = self.completion.take() else {
+            return;
+        };
+        let c = self.cursor;
+        let Some(ctx) = complete::context(buf.line(c.line), c.col) else {
+            return;
+        };
+        if c.line != menu.start.line || ctx.start != menu.start.col || ctx.kind != menu.kind {
+            return;
+        }
+        let items = complete::candidates(&ctx, buf, c.line, &self.index);
+        if items.is_empty() {
+            return;
+        }
+        let current = &menu.items[menu.selected.min(menu.items.len() - 1)].text;
+        let selected = items.iter().position(|i| &i.text == current).unwrap_or(0);
+        self.completion = Some(Completion {
+            items,
+            selected,
+            ..menu
+        });
+    }
+
+    /// Replace the typed text with the selected item.
+    fn accept_completion(&mut self, buf: &mut Buffer) {
+        let Some(menu) = self.completion.take() else {
+            return;
+        };
+        let c = buf.clamp(self.cursor, true);
+        if c.line != menu.start.line || c.col < menu.start.col {
+            return;
+        }
+        let Some(item) = menu.items.get(menu.selected) else {
+            return;
+        };
+        let line = buf.line(c.line).to_vec();
+        let name = item.text.clone();
+        let mut before = name.clone();
+        let mut after = String::new();
+        // Also replace the rest of the word after the cursor.
+        let stop: fn(char) -> bool = match menu.kind {
+            CompKind::Command => |ch| !(ch.is_ascii_alphabetic() || ch == '@'),
+            CompKind::Word => |ch| !ch.is_alphanumeric(),
+            CompKind::Env(_) => |ch| matches!(ch, '}' | '{' | '\\') || ch.is_whitespace(),
+            _ => |ch| matches!(ch, '}' | '{' | ',' | '\\') || ch.is_whitespace(),
+        };
+        let mut end = c.col;
+        while end < line.len() && !stop(line[end]) {
+            end += 1;
+        }
+        let mut remove_after = end - c.col;
+        let next = line.get(end).copied();
+        match menu.kind {
+            CompKind::Command if item.arg && !matches!(next, Some('{' | '[' | '*')) => {
+                before.push('{');
+                after.push('}');
+            }
+            CompKind::Env(begin) => {
+                let closed = next == Some('}');
+                remove_after += usize::from(closed);
+                before.push('}');
+                let rest = &line[end + usize::from(closed)..];
+                let (nb, ne) = complete::count_env(buf, &name, c.line);
+                if begin && rest.iter().all(|ch| ch.is_whitespace()) && ne <= nb {
+                    // Add the matching \end and put the cursor inside.
+                    remove_after = line.len() - c.col;
+                    let indent = buf.indent_of(c.line);
+                    let unit = self.indent_unit();
+                    let end_line = format!("\n{indent}\\end{{{name}}}");
+                    if complete::env_takes_arg(&name) {
+                        before.push('{');
+                        after = format!("}}\n{indent}{unit}{end_line}");
+                    } else {
+                        let body = if complete::is_list_env(&name) {
+                            "\\item "
+                        } else {
+                            ""
+                        };
+                        before.push_str(&format!("\n{indent}{unit}{body}"));
+                        after = end_line;
+                    }
+                }
+            }
+            _ => {}
+        }
+        let key = Key::Complete {
+            remove_before: c.col - menu.start.col,
+            remove_after,
+            before,
+            after,
+        };
+        if let Some(rec) = &mut self.recording {
+            rec.push(key.clone());
+        }
+        self.insert.keys.push(key.clone());
+        self.cursor = c;
+        self.insert_edit(buf, key);
+        // `\begin{}`, `\ref{}`, `\cite{}`...: go straight on to the argument.
+        if menu.kind == CompKind::Command && item.arg {
+            self.open_completion(buf, false);
         }
     }
 
@@ -2631,9 +2903,23 @@ impl Vim {
                 if self.mode == Mode::Replace && c.col < buf.line_len(c.line) {
                     buf.replace_char(c, ch);
                     self.cursor = Pos::new(c.line, c.col + 1);
+                } else if self.mode == Mode::Insert && self.opts.autopairs {
+                    self.cursor = pairs::type_char(buf, c, ch);
                 } else {
                     self.cursor = buf.insert_char(c, ch);
                 }
+            }
+            Key::Complete {
+                remove_before,
+                remove_after,
+                before,
+                after,
+            } => {
+                let start = Pos::new(c.line, c.col.saturating_sub(remove_before));
+                let end = Pos::new(c.line, (c.col + remove_after).min(buf.line_len(c.line)));
+                buf.delete(start, end);
+                self.cursor = buf.insert(start, &before);
+                buf.insert(self.cursor, &after);
             }
             Key::Paste(text) => {
                 self.cursor = buf.insert(c, &text);
@@ -2654,7 +2940,19 @@ impl Vim {
                     buf.delete(Pos::new(c.line, cut), c);
                 }
                 let p = Pos::new(c.line, cut);
-                self.cursor = buf.insert(p, &format!("\n{indent}"));
+                // Enter between a pair, as in `{|}`: put the closer on its
+                // own line and the cursor on an indented line between.
+                let opened = self.mode == Mode::Insert
+                    && self.opts.autopairs
+                    && cut == c.col
+                    && pairs::between_pair(buf.line(c.line), c.col);
+                if opened {
+                    let inner = format!("{indent}{}", self.indent_unit());
+                    self.cursor = buf.insert(p, &format!("\n{inner}"));
+                    buf.insert(self.cursor, &format!("\n{indent}"));
+                } else {
+                    self.cursor = buf.insert(p, &format!("\n{indent}"));
+                }
             }
             Key::Tab => {
                 if self.opts.expandtab {
@@ -2666,7 +2964,16 @@ impl Vim {
                 }
             }
             Key::Backspace | Key::Ctrl('h') => {
-                if c.col > 0 {
+                let both = if self.mode == Mode::Insert && self.opts.autopairs {
+                    pairs::empty_pair_len(buf.line(c.line), c.col)
+                } else {
+                    None
+                };
+                if let Some(after) = both {
+                    // `(|)` loses both halves.
+                    buf.delete(Pos::new(c.line, c.col - 1), Pos::new(c.line, c.col + after));
+                    self.cursor = Pos::new(c.line, c.col - 1);
+                } else if c.col > 0 {
                     buf.delete(Pos::new(c.line, c.col - 1), c);
                     self.cursor = Pos::new(c.line, c.col - 1);
                 } else if c.line > 0 {
@@ -2718,7 +3025,7 @@ impl Vim {
                 let added = buf.line_len(c.line) - before;
                 self.cursor = Pos::new(c.line, c.col + added);
             }
-            Key::Ctrl('d') => {
+            Key::Ctrl('d') | Key::BackTab => {
                 let before = buf.line_len(c.line);
                 self.shift_line(buf, c.line, false);
                 let removed = before - buf.line_len(c.line);
@@ -3021,6 +3328,8 @@ impl Vim {
                         | "expandtab"
                         | "hls"
                         | "hlsearch"
+                        | "ap"
+                        | "autopairs"
                 ) =>
             {
                 (n, false)
@@ -3033,6 +3342,7 @@ impl Vim {
             "wrap" => self.opts.wrap = on,
             "et" | "expandtab" => self.opts.expandtab = on,
             "hls" | "hlsearch" => self.hlsearch = on,
+            "ap" | "autopairs" => self.opts.autopairs = on,
             "sw" | "shiftwidth" | "ts" | "tabstop" | "sts" | "softtabstop" => {
                 match val.and_then(|v| v.parse::<usize>().ok()) {
                     Some(v) if v > 0 && v <= 16 => self.opts.shiftwidth = v,
@@ -3819,5 +4129,174 @@ mod format_tests {
             v.message.as_ref().map(|m| m.0.as_str()),
             Some("Already formatted")
         );
+    }
+}
+
+#[cfg(test)]
+mod completion_tests {
+    use super::*;
+
+    /// Run keys (`\t` Tab, `\n` Enter, `\x1b` Esc, `\x08` Backspace,
+    /// `\x0e` Ctrl-n) on a buffer; returns the text with `|` at the cursor.
+    fn run_with(v: &mut Vim, text: &str, keys: &str) -> String {
+        let mut b = Buffer::from_str(text);
+        for c in keys.chars() {
+            let key = match c {
+                '\t' => Key::Tab,
+                '\n' => Key::Enter,
+                '\x1b' => Key::Esc,
+                '\x08' => Key::Backspace,
+                '\x0e' => Key::Ctrl('n'),
+                '\x0f' => Key::BackTab,
+                c => Key::Char(c),
+            };
+            v.handle_key(&mut b, key, &mut || None);
+        }
+        let mut lines: Vec<String> = (0..b.line_count()).map(|i| b.line_string(i)).collect();
+        let cur = v.cursor;
+        let mut l: Vec<char> = lines[cur.line].chars().collect();
+        l.insert(cur.col.min(l.len()), '|');
+        lines[cur.line] = l.into_iter().collect();
+        lines.join("\n")
+    }
+
+    fn vim() -> Vim {
+        let mut v = Vim::new();
+        v.opts.unnamedplus = false;
+        v
+    }
+
+    fn run(text: &str, keys: &str) -> String {
+        run_with(&mut vim(), text, keys)
+    }
+
+    #[test]
+    fn brackets_close_and_step_over() {
+        assert_eq!(run("", "i\\frac{a}{b}"), "\\frac{a}{b}|");
+        assert_eq!(run("", "i(\x08"), "|");
+        assert_eq!(run("", "i\\[\n"), "\\[\n  |\n\\]");
+        assert_eq!(run("", "i\\item{\n"), "\\item{\n  |\n}");
+        // Undo removes the whole insert, pairs included.
+        assert_eq!(run("", "ia(b\x1bu"), "|");
+        // Can be turned off.
+        let mut v = vim();
+        v.opts.autopairs = false;
+        assert_eq!(run_with(&mut v, "", "i("), "(|");
+    }
+
+    #[test]
+    fn tab_completes_a_single_command_and_its_argument() {
+        // `\textbf` has one match, itself, which takes an argument.
+        assert_eq!(run("", "i\\textbf\t"), "\\textbf{|}");
+        assert_eq!(run("", "i\\textbf\tbold}."), "\\textbf{bold}.|");
+        // `\textb` also matches `\textbackslash`: a menu, Enter takes the first.
+        assert_eq!(run("", "i\\textb\t\n"), "\\textbf{|}");
+    }
+
+    #[test]
+    fn tab_indents_when_there_is_nothing_to_complete() {
+        assert_eq!(run("", "i\t"), "  |");
+        assert_eq!(run("", "ia \t"), "a   |");
+        // A word with no other match also indents.
+        assert_eq!(run("", "iqq\t"), "qq  |");
+        let mut v = vim();
+        v.opts.complete = false;
+        assert_eq!(run_with(&mut v, "", "i\\textb\t"), "\\textb  |");
+    }
+
+    #[test]
+    fn menu_cycles_and_accepts() {
+        // `\sec` matches \section, \section*, \sectionmark... Tab opens the
+        // menu, Tab again moves to the second item, Enter accepts.
+        let mut v = vim();
+        let mut b = Buffer::from_str("");
+        for k in "i\\sec".chars() {
+            v.handle_key(&mut b, Key::Char(k), &mut || None);
+        }
+        v.handle_key(&mut b, Key::Tab, &mut || None);
+        let items: Vec<String> = v
+            .completion()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.text.clone())
+            .collect();
+        assert_eq!(&items[..2], ["\\section", "\\section*"]);
+        v.handle_key(&mut b, Key::Tab, &mut || None);
+        v.handle_key(&mut b, Key::Enter, &mut || None);
+        assert_eq!(b.to_string(), "\\section*");
+        assert!(v.completion().is_none());
+        assert_eq!(v.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn typing_filters_and_escape_leaves_insert() {
+        let mut v = vim();
+        let mut b = Buffer::from_str("");
+        for k in "i\\s".chars() {
+            v.handle_key(&mut b, Key::Char(k), &mut || None);
+        }
+        v.handle_key(&mut b, Key::Tab, &mut || None);
+        let n = v.completion().unwrap().items.len();
+        for k in "ubs".chars() {
+            v.handle_key(&mut b, Key::Char(k), &mut || None);
+        }
+        let m = v.completion().unwrap();
+        assert!(m.items.len() < n);
+        assert_eq!(m.items[0].text, "\\subsection");
+        // A character that ends the command closes the menu.
+        v.handle_key(&mut b, Key::Char(' '), &mut || None);
+        assert!(v.completion().is_none());
+        // Esc with the menu open closes it and leaves insert mode.
+        for k in "\\alp".chars() {
+            v.handle_key(&mut b, Key::Char(k), &mut || None);
+        }
+        v.handle_key(&mut b, Key::Ctrl('n'), &mut || None);
+        assert!(v.completion().is_some() || b.to_string().ends_with("\\alpha"));
+        v.handle_key(&mut b, Key::Esc, &mut || None);
+        assert!(v.completion().is_none());
+        assert_eq!(v.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn begin_completion_adds_the_end() {
+        let r = run("", "i\\begin{itemiz\t");
+        assert_eq!(r, "\\begin{itemize}\n  \\item |\n\\end{itemize}");
+        let r = run("  ", "A\\begin{tabula\t\n");
+        assert_eq!(r, "  \\begin{tabular}{|}\n    \n  \\end{tabular}");
+        // An \end already waiting below is not doubled.
+        let r = run("\n\\end{center}", "ggi\\begin{cente\t");
+        assert_eq!(r, "\\begin{center}|\n\\end{center}");
+        // \end{ offers the open environment.
+        let r = run("\\begin{figure}\nx", "Go\\end{\t\n");
+        assert_eq!(r, "\\begin{figure}\nx\n\\end{figure}|");
+    }
+
+    #[test]
+    fn labels_citations_and_words() {
+        let mut v = vim();
+        let mut ix = ProjectIndex::default();
+        ix.add_bib("@book{knuth84,\n title={TeX}\n}");
+        v.index = std::rc::Rc::new(ix);
+        assert_eq!(run_with(&mut v, "", "i\\cite{kn\t"), "\\cite{knuth84|}");
+        assert_eq!(
+            run("\\label{fig:plot}\n", "Gi\\ref{fi\t"),
+            "\\label{fig:plot}\n\\ref{fig:plot|}"
+        );
+        assert_eq!(
+            run("Integration\n", "GiInte\t"),
+            "Integration\nIntegration|"
+        );
+    }
+
+    #[test]
+    fn dot_repeats_the_completed_text() {
+        let r = run("\n", "i\\textbf\tx\x1bj.");
+        assert_eq!(r, "\\textbf{x}\n\\textbf{|x}");
+    }
+
+    #[test]
+    fn shift_tab_dedents() {
+        assert_eq!(run("    x", "A\x0f"), "  x|");
     }
 }
