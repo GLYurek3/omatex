@@ -291,6 +291,10 @@ pub struct PdfViewer {
     pub tint: Option<Tint>,
     last_layout: Vec<Rect>,
     last_scale: f32,
+    /// Scroll offset as of the last frame, for middle-button panning.
+    scroll_off: Vec2,
+    /// The middle button went down over the PDF and is still held.
+    panning: bool,
     current_page: usize,
     pending_page_restore: Option<(usize, f32)>,
 }
@@ -357,6 +361,8 @@ impl PdfViewer {
             tint: None,
             last_layout: Vec::new(),
             last_scale: 1.0,
+            scroll_off: Vec2::ZERO,
+            panning: false,
             current_page: 1,
             pending_page_restore: None,
         }
@@ -533,14 +539,39 @@ impl PdfViewer {
             scroll_offset = Some((r.min.y + y_pt * scale - avail.y * 0.3).max(0.0));
         }
 
+        // Middle-button drag pans the pages (like a hand tool).
+        let (mid_pressed, mid_down, delta) = ui.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Middle),
+                i.pointer.middle_down(),
+                i.pointer.delta(),
+            )
+        });
+        if hovered && mid_pressed {
+            self.panning = true;
+        }
+        if !mid_down {
+            self.panning = false;
+        }
+        let mut pan_to: Option<Vec2> = None;
+        if self.panning {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            if delta != Vec2::ZERO {
+                let max = (content - avail).max(Vec2::ZERO);
+                pan_to = Some((self.scroll_off - delta).clamp(Vec2::ZERO, max));
+            }
+        }
+
         let mut sa = egui::ScrollArea::both()
             .id_salt("pdf-scroll")
             .auto_shrink([false, false]);
         if let Some(off) = scroll_offset {
             sa = sa.vertical_scroll_offset(off);
+        } else if let Some(off) = pan_to {
+            sa = sa.scroll_offset(off);
         }
         let tint_bg = self.tint.map(|t| t.paper);
-        sa.show_viewport(ui, |ui, viewport| {
+        let out = sa.show_viewport(ui, |ui, viewport| {
             ui.set_min_size(content);
             let origin = ui.min_rect().min;
             let x_off = ((content.x - content_w) / 2.0).max(gap);
@@ -597,7 +628,11 @@ impl PdfViewer {
                         action = PdfAction::Jump(file, line);
                     }
                 }
-                resp.on_hover_text_at_pointer("Double-click to jump to the source");
+                if !self.panning {
+                    resp.on_hover_text_at_pointer(
+                        "Double-click to jump to the source · middle-drag to pan",
+                    );
+                }
                 if let Some((t, at)) = &self.highlight
                     && t.page == page
                 {
@@ -624,6 +659,7 @@ impl PdfViewer {
             // Free textures far from view.
             self.textures.retain(|p, _| keep.contains(p));
         });
+        self.scroll_off = out.state.clamped_offset();
         self.last_layout = layout;
         self.last_scale = scale;
         let _ = Vec2::ZERO;

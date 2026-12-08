@@ -91,6 +91,8 @@ pub struct Settings {
     /// Recolor the PDF with the Omarchy theme (paper → background, ink → foreground).
     pub pdf_theme_colors: bool,
     pub default_engine: Engine,
+    /// Format the open TeX file when saving with `:w` or Ctrl+S.
+    pub format_on_save: bool,
 }
 
 impl Default for Settings {
@@ -106,6 +108,7 @@ impl Default for Settings {
             clipboard_unnamedplus: true,
             pdf_theme_colors: false,
             default_engine: Engine::Pdflatex,
+            format_on_save: false,
         }
     }
 }

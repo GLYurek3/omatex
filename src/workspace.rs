@@ -190,6 +190,16 @@ fn file_icon(name: &str, is_dir: bool, open: bool) -> &'static str {
     }
 }
 
+/// Files the LaTeX formatter understands.
+fn is_tex_source(p: &Path) -> bool {
+    p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        matches!(
+            e.to_ascii_lowercase().as_str(),
+            "tex" | "ltx" | "sty" | "cls" | "tikz"
+        )
+    })
+}
+
 fn mtime(p: &Path) -> Option<SystemTime> {
     std::fs::metadata(p).and_then(|m| m.modified()).ok()
 }
@@ -441,6 +451,48 @@ impl Workspace {
             }
         }
         err.map_or(Ok(()), Err)
+    }
+
+    /// Format the open TeX file. `report` shows the outcome in the status
+    /// line; errors are always shown.
+    fn format_current(&mut self, sh: &mut Shared, report: bool) {
+        let Some(cur) = self.current.clone() else {
+            return;
+        };
+        let Some(Doc::Text { buf, .. }) = self.docs.get_mut(&cur) else {
+            return;
+        };
+        if !is_tex_source(&cur) {
+            if report {
+                self.vim.set_message(
+                    "Only TeX files (.tex, .sty, .cls, ...) can be formatted",
+                    true,
+                );
+            }
+            return;
+        }
+        self.vim.can_format = true;
+        match self.vim.format_document(buf) {
+            Ok(changed) => {
+                if report {
+                    self.vim.set_message(
+                        if changed {
+                            "Formatted"
+                        } else {
+                            "Already formatted"
+                        },
+                        false,
+                    );
+                }
+                if changed {
+                    self.last_edit = Some(Instant::now());
+                    if sh.settings.auto_compile {
+                        self.compile_due = Some(Instant::now() + Duration::from_millis(1500));
+                    }
+                }
+            }
+            Err(e) => self.vim.set_message(e, true),
+        }
     }
 
     fn any_dirty(&self) -> bool {
@@ -837,13 +889,23 @@ impl Workspace {
 
         // Global shortcuts (taken before the editor sees them).
         if self.modal.is_none() {
-            let (save, build) = ctx.input_mut(|i| {
+            let (format, save, build) = ctx.input_mut(|i| {
                 (
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::F,
+                    ),
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
                 )
             });
+            if format {
+                self.format_current(sh, true);
+            }
             if save {
+                if sh.settings.format_on_save {
+                    self.format_current(sh, false);
+                }
                 let _ = self.save_all();
                 self.start_compile();
             }
@@ -1006,6 +1068,17 @@ impl Workspace {
                         {
                             sh.settings_changed = true;
                         }
+                        if ui
+                            .add_enabled(
+                                self.current.as_deref().is_some_and(is_tex_source),
+                                egui::Button::new("Format document").shortcut_text("Ctrl+Shift+F"),
+                            )
+                            .on_disabled_hover_text("Open a .tex file to format it")
+                            .clicked()
+                        {
+                            self.format_current(sh, true);
+                            ui.close();
+                        }
                         if ui.button("Recompile from scratch").clicked() {
                             self.recompile_from_scratch();
                             ui.close();
@@ -1127,6 +1200,7 @@ impl Workspace {
             let cur = self.current.clone();
             let mut effects = Vec::new();
             let mut edited = false;
+            self.vim.can_format = cur.as_deref().is_some_and(is_tex_source);
             match cur.as_ref().and_then(|c| self.docs.get_mut(c)) {
                 Some(Doc::Text { buf, .. }) => {
                     // Errors and warnings from the last compile, for the gutter.
@@ -1211,6 +1285,9 @@ impl Workspace {
             for e in effects {
                 match e {
                     Effect::Save => {
+                        if sh.settings.format_on_save {
+                            self.format_current(sh, false);
+                        }
                         match self.save_all() {
                             Ok(()) => {
                                 if let Some(cur) = &self.current {

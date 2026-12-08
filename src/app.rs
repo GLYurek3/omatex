@@ -335,6 +335,16 @@ impl OmatexApp {
                 changed |= ui.checkbox(&mut s.wrap, "Wrap long lines").changed();
                 changed |= ui
                     .checkbox(
+                        &mut s.format_on_save,
+                        "Format TeX files when saving (:w or Ctrl+S)",
+                    )
+                    .on_hover_text(
+                        "Fixes indentation, trailing spaces, blank lines and table columns. \
+                         Ctrl+Shift+F or :Format formats at any time.",
+                    )
+                    .changed();
+                changed |= ui
+                    .checkbox(
                         &mut s.clipboard_unnamedplus,
                         "Yank and put use the system clipboard (unnamedplus)",
                     )

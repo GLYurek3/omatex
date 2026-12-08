@@ -41,7 +41,8 @@ omatex --list          print all projects
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
 | PDF → code | Double-click in the PDF. |
 | Code → PDF | **Show in PDF**. |
-| PDF zoom | `Ctrl+scroll`, or **Fit** / **-** / **+**. |
+| PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
+| Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ▾ menu. Settings can also format on every save. See [Formatter](#formatter). |
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
 | History | **History** lists every version by day. Select one to see its diff, then **Restore** it or **Download** it as a zip. A restore never loses anything: the current state is committed first. |
 | Download | Project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
@@ -54,7 +55,7 @@ The editor uses its own Vim engine. It supports:
 
 - **Modes:** normal, insert, replace, visual, visual-line and command-line, with counts, registers (`"a`–`"z`, `"0`, `"+`, `"_`) and the `.` repeat.
 - **Motions:** `h j k l`, `w W b B e E ge`, `0 ^ $`, `gg G`, `f F t T ; ,`, `%`, `{ }`, `H M L`, `gj gk`, `/ ? n N * #`, and marks (`m`, `'`, `` ` ``).
-- **Operators:** `d c y > < g~ gu gU`, combined with any motion or text object.
+- **Operators:** `d c y > < = g~ gu gU`, combined with any motion or text object. `=` re-indents (`==`, `gg=G`, or `=` in visual mode).
 - **Text objects:** `iw aw iW aW`, quotes, brackets (`ib ab iB aB i[ a[`…), and two for LaTeX: `i$ a$` (inline math) and `ie ae` (the enclosing `\begin…\end` environment).
   - Bracket objects also reach forward on the current line, so `ci{` on `\section{Old}` changes the title.
 - **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V gv`.
@@ -67,11 +68,25 @@ The editor uses its own Vim engine. It supports:
   - `:e file` opens or creates a file.
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
+  - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
   - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls` (each with a `no…` form) and `sw=N`.
 - **Clipboard:**
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
   - `Ctrl+Shift+V` pastes.
   - `Ctrl+C` in visual mode copies.
+
+## Formatter
+
+The formatter tidies `.tex`, `.sty` and `.cls` files:
+
+- Indents environments, `{ }` groups and `\[ \]` one level each. The body of `document` stays flat.
+- Hangs text after `\item` under its item.
+- Lines up the `&` columns of tables, `align`, matrices and `cases`. `&=` stays together.
+- Removes trailing spaces and turns runs of blank lines into one.
+
+It only changes whitespace that TeX ignores. Verbatim environments (`verbatim`, `lstlisting`, `minted`, `comment`, and any defined with `\DefineVerbatimEnvironment` or `\lstnewenvironment`), `\verb`, `\url` and comments are left as they are. Before anything is replaced, the result is checked to contain exactly the same text apart from whitespace; if it doesn't, nothing changes. Formatting is a single undo step (`u`).
+
+The indent width is the editor's (Settings, or `:set sw=4`). `:set noet` indents with tabs.
 
 ## Home screen keys
 

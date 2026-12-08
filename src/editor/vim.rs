@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use regex::Regex;
 
 use super::buffer::{Buffer, Pos, wrap_starts};
+use super::format::{FormatOptions, format_lines};
+
+const NOT_TEX: &str = "Only TeX files (.tex, .sty, .cls, ...) can be formatted";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -152,6 +155,8 @@ enum Op {
     Yank,
     Indent,
     Dedent,
+    /// `=`: re-indent lines with the LaTeX formatter.
+    Reindent,
     Lower,
     Upper,
     Toggle,
@@ -245,6 +250,8 @@ pub struct Vim {
     search_fwd: bool,
     search_re: Option<(String, Option<Regex>)>,
     pub hlsearch: bool,
+    /// The open file is TeX source, so `=` and `:Format` may format it.
+    pub can_format: bool,
     pub cmdline: String,
     cmd_kind: CmdKind,
     cmd_from_visual: bool,
@@ -773,6 +780,7 @@ fn parse(keys: &[Key], visual: bool) -> Parse {
         Some('y') => (Some(Op::Yank), 1),
         Some('>') => (Some(Op::Indent), 1),
         Some('<') => (Some(Op::Dedent), 1),
+        Some('=') => (Some(Op::Reindent), 1),
         Some('g') => match keys.get(i + 1) {
             None => return Parse::Incomplete,
             Some(Key::Char('~')) => (Some(Op::Toggle), 2),
@@ -800,7 +808,7 @@ fn parse(keys: &[Key], visual: bool) -> Parse {
         // Doubled operator: dd, cc, yy, >>, <<, g~~, guu, gUU (also gugu etc).
         let doubled = match (op, ch(k2)) {
             (Op::Delete, Some('d')) | (Op::Change, Some('c')) | (Op::Yank, Some('y')) => true,
-            (Op::Indent, Some('>')) | (Op::Dedent, Some('<')) => true,
+            (Op::Indent, Some('>')) | (Op::Dedent, Some('<')) | (Op::Reindent, Some('=')) => true,
             (Op::Toggle, Some('~')) | (Op::Lower, Some('u')) | (Op::Upper, Some('U')) => true,
             (Op::Toggle | Op::Lower | Op::Upper, Some('g')) => match keys.get(j + 1) {
                 None => return Parse::Incomplete,
@@ -1004,6 +1012,7 @@ impl Vim {
             search_fwd: true,
             search_re: None,
             hlsearch: true,
+            can_format: true,
             cmdline: String::new(),
             cmd_kind: CmdKind::Ex,
             cmd_from_visual: false,
@@ -1842,6 +1851,72 @@ impl Vim {
         }
     }
 
+    // ------------------------------------------------------------ formatting
+
+    fn format_options(&self, collapse_blank_lines: bool) -> FormatOptions {
+        let mut o = FormatOptions::new(self.opts.shiftwidth, self.opts.expandtab);
+        o.collapse_blank_lines = collapse_blank_lines;
+        o
+    }
+
+    /// Format the whole document (one undo step). Returns whether anything
+    /// changed; on error nothing is changed.
+    pub fn format_document(&mut self, buf: &mut Buffer) -> Result<bool, String> {
+        if !self.can_format {
+            return Err(NOT_TEX.into());
+        }
+        let lines: Vec<String> = (0..buf.line_count()).map(|i| buf.line_string(i)).collect();
+        let f = format_lines(&lines, &self.format_options(true))?;
+        if f.lines == lines {
+            return Ok(false);
+        }
+        // Keep the cursor on the same text: same line, same distance from
+        // the first non-blank character.
+        let cur = self.cursor;
+        let old_first = buf.first_non_blank(cur.line);
+        let line = f.line_map.get(cur.line).copied().unwrap_or(0);
+        buf.replace_all(&f.lines.join("\n"), cur);
+        let line = line.min(buf.last_line());
+        let first = buf.first_non_blank(line);
+        let col = first + cur.col.saturating_sub(old_first);
+        let max = if self.mode == Mode::Insert {
+            buf.line_len(line)
+        } else {
+            buf.line_len(line).saturating_sub(1)
+        };
+        self.cursor = Pos::new(line, col.min(max));
+        self.want_col = self.cursor.col;
+        Ok(true)
+    }
+
+    /// `:Format`, `Ctrl+Shift+F`: format and say how it went.
+    pub fn format_and_report(&mut self, buf: &mut Buffer) {
+        match self.format_document(buf) {
+            Ok(true) => self.set_message("Formatted", false),
+            Ok(false) => self.set_message("Already formatted", false),
+            Err(err) => self.set_message(err, true),
+        }
+    }
+
+    /// Re-indent lines `a..=b`, keeping the number of lines. The whole
+    /// document is read so that the indentation follows its structure.
+    fn reindent_lines(&mut self, buf: &mut Buffer, a: usize, b: usize) -> Result<bool, String> {
+        if !self.can_format {
+            return Err(NOT_TEX.into());
+        }
+        let lines: Vec<String> = (0..buf.line_count()).map(|i| buf.line_string(i)).collect();
+        let f = format_lines(&lines, &self.format_options(false))?;
+        let b = b.min(lines.len().saturating_sub(1));
+        if (a..=b).all(|l| f.lines[l] == lines[l]) {
+            return Ok(false);
+        }
+        buf.checkpoint(self.cursor);
+        for l in a..=b {
+            buf.set_line(l, &f.lines[l]);
+        }
+        Ok(true)
+    }
+
     // ------------------------------------------------------------ operators
 
     fn operate(
@@ -2001,6 +2076,18 @@ impl Vim {
                     for _ in 0..times {
                         self.shift_line(buf, l, op == Op::Indent);
                     }
+                }
+                self.cursor = Pos::new(s.line, buf.first_non_blank(s.line));
+            }
+            Op::Reindent => {
+                match self.reindent_lines(buf, s.line, e.line) {
+                    Ok(_) => {
+                        let n = e.line - s.line + 1;
+                        if n > 2 {
+                            self.set_message(format!("{n} lines indented"), false);
+                        }
+                    }
+                    Err(err) => self.set_message(err, true),
                 }
                 self.cursor = Pos::new(s.line, buf.first_non_blank(s.line));
             }
@@ -2833,6 +2920,16 @@ impl Vim {
                     self.effects.push(Effect::OpenFile(arg_nobang.to_string()));
                 }
             }
+            "Format" | "format" | "fmt" | "Fmt" => match range {
+                Some((a, b)) if !(a == 0 && b == buf.last_line()) => {
+                    match self.reindent_lines(buf, a, b) {
+                        Ok(true) => self.set_message("Formatted", false),
+                        Ok(false) => self.set_message("Already formatted", false),
+                        Err(err) => self.set_message(err, true),
+                    }
+                }
+                _ => self.format_and_report(buf),
+            },
             "make" | "compile" | "Make" | "latex" | "VimtexCompile" => {
                 self.effects.push(Effect::Compile)
             }
@@ -3657,5 +3754,70 @@ mod regression_tests3 {
         let line = b.line_string(2);
         let m: Vec<_> = re.find_iter(&line).map(|m| (m.start(), m.end())).collect();
         assert_eq!(m, vec![(1, 8)]);
+    }
+}
+
+#[cfg(test)]
+mod format_tests {
+    use super::*;
+
+    fn run(text: &str, keys: &str) -> (Vim, Buffer) {
+        let mut b = Buffer::from_str(text);
+        let mut v = Vim::new();
+        v.opts.unnamedplus = false;
+        for c in keys.chars() {
+            let key = match c {
+                '\n' => Key::Enter,
+                '\x1b' => Key::Esc,
+                c => Key::Char(c),
+            };
+            v.handle_key(&mut b, key, &mut || None);
+        }
+        (v, b)
+    }
+
+    const SRC: &str = "\\begin{itemize}\n\\item a\n      \\item b\n\n\n\\end{itemize}";
+
+    #[test]
+    fn double_equals_reindents_one_line() {
+        let (_, b) = run(SRC, "jj==");
+        assert_eq!(
+            b.to_string(),
+            "\\begin{itemize}\n\\item a\n  \\item b\n\n\n\\end{itemize}"
+        );
+    }
+
+    #[test]
+    fn equals_motion_and_visual_keep_line_count() {
+        let (v, b) = run(SRC, "gg=G");
+        assert_eq!(
+            b.to_string(),
+            "\\begin{itemize}\n  \\item a\n  \\item b\n\n\n\\end{itemize}"
+        );
+        assert_eq!(v.cursor, Pos::new(0, 0));
+        let (v, b) = run(SRC, "jVj=");
+        assert_eq!(
+            b.to_string(),
+            "\\begin{itemize}\n  \\item a\n  \\item b\n\n\n\\end{itemize}"
+        );
+        assert_eq!(v.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn format_command_formats_and_undoes_in_one_step() {
+        let (mut v, mut b) = run(SRC, "jjfb:Format\n");
+        assert_eq!(
+            b.to_string(),
+            "\\begin{itemize}\n  \\item a\n  \\item b\n\n\\end{itemize}"
+        );
+        // The cursor stays on the "b".
+        assert_eq!(b.char_at(v.cursor), Some('b'));
+        v.handle_key(&mut b, Key::Char('u'), &mut || None);
+        assert_eq!(b.to_string(), SRC);
+        let (v, _) = run("x\n", ":fmt\n");
+        assert_eq!(
+            v.message.as_ref().map(|m| m.0.as_str()),
+            Some("Already formatted")
+        );
     }
 }
