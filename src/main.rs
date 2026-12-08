@@ -6,6 +6,7 @@ mod config;
 mod editor;
 mod git;
 mod home;
+mod import;
 mod pdf;
 mod project;
 mod templates;

@@ -169,7 +169,7 @@ impl Store {
         })
     }
 
-    fn new_project_dir(
+    pub(crate) fn new_project_dir(
         &self,
         name: &str,
         main_file: &str,
@@ -198,7 +198,7 @@ impl Store {
         Ok(p)
     }
 
-    fn finish_new(&self, p: &Project, message: &str) -> Result<(), String> {
+    pub(crate) fn finish_new(&self, p: &Project, message: &str) -> Result<(), String> {
         let files = p.files_dir();
         if !files.join(".gitignore").exists() {
             std::fs::write(files.join(".gitignore"), GITIGNORE).map_err(|e| e.to_string())?;

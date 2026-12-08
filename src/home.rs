@@ -65,6 +65,18 @@ pub struct HomeState {
     selected: usize,
     modal: Option<Modal>,
     focus_search: bool,
+    /// Results of a running zip import (picker + unpacking in a thread).
+    import_rx: Option<std::sync::mpsc::Receiver<ImportMsg>>,
+    /// Projects imported so far in the running batch.
+    import_ids: Vec<String>,
+}
+
+enum ImportMsg {
+    /// The file picker closed without a choice.
+    Cancelled,
+    Done(Result<crate::import::Imported, String>),
+    /// All zips of this batch are done.
+    Finished,
 }
 
 impl HomeState {
@@ -78,6 +90,8 @@ impl HomeState {
             selected: 0,
             modal: None,
             focus_search: false,
+            import_rx: None,
+            import_ids: Vec::new(),
         };
         s.reload(store);
         s
@@ -139,6 +153,115 @@ fn tag_chip(ui: &mut egui::Ui, c: &Colors, tag: &str) -> egui::Response {
         .stroke(egui::Stroke::new(1.0, mix(c.bg, col, 0.5)))
         .corner_radius(8.0);
     ui.add(b)
+}
+
+/// Ask for a `.zip` (portal file chooser, zenity as a fallback).
+fn pick_zip() -> Option<std::path::PathBuf> {
+    if util::file_portal_available() || !std::path::Path::new("/usr/bin/zenity").exists() {
+        return rfd::FileDialog::new()
+            .set_title("Import a project from a .zip")
+            .add_filter("Zip archive", &["zip", "ZIP"])
+            .pick_file();
+    }
+    // No portal: use zenity instead.
+    std::process::Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--title=Import a project from a .zip",
+            "--file-filter=Zip archives | *.zip *.ZIP",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Import zips in the background: `pick` asks for one first, otherwise
+/// `zips` are imported.
+fn start_import(st: &mut HomeState, sh: &Shared, pick: bool, zips: Vec<std::path::PathBuf>) {
+    if st.import_rx.is_some() {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let root = sh.store.root().to_path_buf();
+    let engine = sh.settings.default_engine;
+    std::thread::spawn(move || {
+        let zips = if pick {
+            match pick_zip() {
+                Some(p) => vec![p],
+                None => {
+                    let _ = tx.send(ImportMsg::Cancelled);
+                    return;
+                }
+            }
+        } else {
+            zips
+        };
+        let store = match Store::open(root) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = tx.send(ImportMsg::Done(Err(e)));
+                let _ = tx.send(ImportMsg::Finished);
+                return;
+            }
+        };
+        for z in zips {
+            let r = store.import_zip(&z, engine).map_err(|e| {
+                let name = z.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                format!("Could not import {name}: {e}")
+            });
+            let _ = tx.send(ImportMsg::Done(r));
+        }
+        let _ = tx.send(ImportMsg::Finished);
+    });
+    st.import_rx = Some(rx);
+    st.import_ids.clear();
+}
+
+/// Handle finished imports. Returns a project to open (when exactly one
+/// zip was imported).
+fn poll_import(st: &mut HomeState, ui: &egui::Ui, sh: &mut Shared) -> Option<String> {
+    let rx = st.import_rx.as_ref()?;
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    let mut reload = false;
+    let mut finished = false;
+    while let Ok(m) = rx.try_recv() {
+        match m {
+            ImportMsg::Cancelled => finished = true,
+            ImportMsg::Finished => finished = true,
+            ImportMsg::Done(Ok(r)) => {
+                let mut text = format!(
+                    "Imported \"{}\" ({} file{})",
+                    r.project.meta.name,
+                    r.files,
+                    if r.files == 1 { "" } else { "s" }
+                );
+                if r.skipped > 0 {
+                    text.push_str(&format!(
+                        "; left out {} unsafe or unneeded entr{}",
+                        r.skipped,
+                        if r.skipped == 1 { "y" } else { "ies" }
+                    ));
+                }
+                sh.toasts.success(text);
+                st.import_ids.push(r.project.id);
+                reload = true;
+            }
+            ImportMsg::Done(Err(e)) => sh.toasts.error(e),
+        }
+    }
+    if reload {
+        st.reload(sh.store);
+    }
+    if !finished {
+        return None;
+    }
+    st.import_rx = None;
+    // Open a single import straight away; several stay on the home screen.
+    let ids = std::mem::take(&mut st.import_ids);
+    if ids.len() == 1 { ids.into_iter().next() } else { None }
 }
 
 fn mutate(store: &Store, id: &str, f: impl FnOnce(&mut Project)) -> Result<(), String> {
@@ -221,6 +344,35 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
     let mut open: Option<String> = None;
     let mut changed = false;
 
+    // Zip files dropped onto the home screen are imported as projects.
+    let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+        i.raw
+            .dropped_files
+            .iter()
+            .map(|f| f.path().to_path_buf())
+            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
+            .collect()
+    });
+    let others = ui.input(|i| i.raw.dropped_files.len()) - dropped.len();
+    if others > 0 {
+        sh.toasts.info("Only .zip files can be imported here. Open a project to add other files to it");
+    }
+    if !dropped.is_empty() {
+        if st.import_rx.is_some() {
+            sh.toasts.info("Wait for the current import to finish, then drop again");
+        } else {
+            sh.toasts.info(format!(
+                "Importing {} zip file{}…",
+                dropped.len(),
+                if dropped.len() == 1 { "" } else { "s" }
+            ));
+            start_import(st, sh, false, dropped);
+        }
+    }
+    if let Some(id) = poll_import(st, ui, sh) {
+        open = Some(id);
+    }
+
     // ------------------------------------------------------------------ sidebar
     egui::Panel::left("home-side")
         .exact_size(230.0)
@@ -242,6 +394,19 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                     name: String::new(),
                     template: "builtin-blank".into(),
                 });
+            }
+            ui.add_space(6.0);
+            let busy = st.import_rx.is_some();
+            let import_btn = egui::Button::new(
+                RichText::new(if busy { "Importing…" } else { "⬇  Import .zip" }).color(c.fg),
+            )
+            .min_size(egui::vec2(ui.available_width(), 30.0));
+            if ui
+                .add_enabled(!busy, import_btn)
+                .on_hover_text("Make a project from a .zip, e.g. one downloaded from Overleaf (i)\nYou can also drop .zip files onto this window")
+                .clicked()
+            {
+                start_import(st, sh, true, Vec::new());
             }
             ui.add_space(14.0);
             let count = |f: &Filter| -> usize {
@@ -406,15 +571,19 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             // Keyboard navigation (only when no text field has focus).
             let typing = ui.ctx().memory(|m| m.focused().is_some());
             if !typing && st.modal.is_none() && !*sh.show_settings {
-                let (down, up, enter, slash, n) = ui.input(|i| {
+                let (down, up, enter, slash, n, imp) = ui.input(|i| {
                     (
                         i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown),
                         i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp),
                         i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::O),
                         i.key_pressed(egui::Key::Slash),
                         i.key_pressed(egui::Key::N),
+                        i.key_pressed(egui::Key::I),
                     )
                 });
+                if imp {
+                    start_import(st, sh, true, Vec::new());
+                }
                 if down && st.selected + 1 < list.len() {
                     st.selected += 1;
                 }
@@ -762,6 +931,23 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
     if changed {
         st.reload(sh.store);
     }
+    // While files are dragged over the window, say what dropping does.
+    if ui.input(|i| !i.raw.hovered_files.is_empty()) {
+        let r = ui.ctx().content_rect();
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::unique("home-drop"),
+        ));
+        painter.rect_filled(r, 0.0, c.bg.gamma_multiply(0.85));
+        painter.rect_stroke(r.shrink(6.0), 8.0, egui::Stroke::new(2.0, c.accent), egui::StrokeKind::Inside);
+        painter.text(
+            r.center(),
+            egui::Align2::CENTER_CENTER,
+            "Drop .zip files to import them as projects",
+            egui::FontId::proportional(22.0),
+            c.fg,
+        );
+    }
     open
 }
 
@@ -1090,4 +1276,164 @@ fn modals(st: &mut HomeState, ctx: &egui::Context, sh: &mut Shared, c: &Colors) 
         st.modal = None;
     }
     open
+}
+
+#[cfg(test)]
+mod import_ui_tests {
+    use super::*;
+    use crate::app::{Toasts, ToastKind};
+    use crate::config::Settings;
+    use crate::theme::{DesktopLook, Palette};
+    use std::io::Write;
+
+    struct Rig {
+        ctx: egui::Context,
+        _dir: tempfile::TempDir,
+        dir: std::path::PathBuf,
+        store: Store,
+        settings: Settings,
+        toasts: Toasts,
+        colors: Colors,
+        look: DesktopLook,
+        tx: std::sync::mpsc::Sender<JobMsg>,
+        _rx: std::sync::mpsc::Receiver<JobMsg>,
+        show_settings: bool,
+        home: HomeState,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path().to_path_buf();
+            let store = Store::open(dir.join("data")).unwrap();
+            let palette = Palette::fallback();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let home = HomeState::new(&store);
+            Rig {
+                ctx: egui::Context::default(),
+                _dir: d,
+                dir,
+                store,
+                settings: Settings::default(),
+                toasts: Toasts::default(),
+                colors: Colors::from_palette(&palette),
+                look: DesktopLook {
+                    theme_name: "Test".into(),
+                    palette,
+                    font_family: String::new(),
+                    font_file: None,
+                    base_size: 14.0,
+                    rounding: 0,
+                },
+                tx,
+                _rx: rx,
+                show_settings: false,
+                home,
+            }
+        }
+
+        /// One frame; returns the project the home screen asks to open.
+        fn frame(&mut self, dropped: Vec<std::path::PathBuf>) -> Option<String> {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                dropped_files: dropped
+                    .into_iter()
+                    .map(|p| std::sync::Arc::new(TestDrop(p)) as egui::DroppedFileHandle)
+                    .collect(),
+                ..Default::default()
+            };
+            let mut open = None;
+            let mut out = self.ctx.run_ui(input, |ui| {
+                let mut sh = Shared {
+                    colors: &self.colors,
+                    look: &self.look,
+                    settings: &mut self.settings,
+                    settings_changed: false,
+                    store: &self.store,
+                    toasts: &mut self.toasts,
+                    jobs: &self.tx,
+                    show_settings: &mut self.show_settings,
+                };
+                open = home_ui(&mut self.home, ui, &mut sh);
+            });
+            out.textures_delta.clear();
+            open
+        }
+
+        /// Run frames until the running import is done.
+        fn settle(&mut self) -> Option<String> {
+            for _ in 0..500 {
+                if let Some(id) = self.frame(Vec::new()) {
+                    return Some(id);
+                }
+                if self.home.import_rx.is_none() {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the import never finished");
+        }
+
+        fn zip(&self, name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+            let path = self.dir.join(name);
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (n, body) in files {
+                z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+                z.write_all(body.as_bytes()).unwrap();
+            }
+            z.finish().unwrap();
+            path
+        }
+
+        fn toasts(&self, kind: ToastKind) -> Vec<String> {
+            self.toasts.0.iter().filter(|t| t.kind == kind).map(|t| t.text.clone()).collect()
+        }
+    }
+
+    /// A file dropped onto the window, as the windowing backend reports it.
+    #[derive(Debug)]
+    struct TestDrop(std::path::PathBuf);
+    impl egui::DroppedFile for TestDrop {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+
+    const DOC: &str = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
+
+    #[test]
+    fn dropping_one_zip_imports_and_opens_it() {
+        let mut r = Rig::new();
+        let z = r.zip("Paper.zip", &[("main.tex", DOC)]);
+        assert_eq!(r.frame(vec![z]), None);
+        let id = r.settle().expect("a single import opens the project");
+        let p = r.store.get(&id).unwrap();
+        assert_eq!(p.meta.name, "Paper");
+        assert!(p.files_dir().join("main.tex").is_file());
+        assert_eq!(r.toasts(ToastKind::Success), vec!["Imported \"Paper\" (1 file)"]);
+        assert!(r.home.projects.iter().any(|q| q.id == id), "the list was reloaded");
+    }
+
+    #[test]
+    fn dropping_several_zips_stays_home_and_reports_each() {
+        let mut r = Rig::new();
+        let a = r.zip("A.zip", &[("main.tex", DOC)]);
+        let b = r.zip("B.zip", &[("a.png", "x")]);
+        let c = r.zip("C.zip", &[("x/main.tex", DOC), ("x/y.tex", "y")]);
+        let notes = r.dir.join("notes.txt");
+        std::fs::write(&notes, "x").unwrap();
+        r.frame(vec![a, b, c, notes]);
+        assert_eq!(r.settle(), None);
+        let mut names: Vec<_> = r.store.list().into_iter().map(|p| p.meta.name).collect();
+        names.sort();
+        assert_eq!(names, vec!["A", "C"]);
+        assert_eq!(r.toasts(ToastKind::Success).len(), 2);
+        let errors = r.toasts(ToastKind::Error);
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].starts_with("Could not import B.zip"), "{errors:?}");
+        assert!(r.toasts(ToastKind::Info).iter().any(|t| t.contains("Only .zip files")));
+    }
 }

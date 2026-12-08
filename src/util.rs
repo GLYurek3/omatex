@@ -207,3 +207,26 @@ mod tests {
         assert_eq!(sanitize_filename("  .. "), "untitled");
     }
 }
+
+/// Whether a desktop portal file chooser answers on the session bus. When
+/// it does, a closed dialog means the user cancelled, so no fallback
+/// chooser should appear. Checked once per run.
+pub fn file_portal_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        std::process::Command::new("busctl")
+            .args([
+                "--user",
+                "--timeout=5",
+                "introspect",
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.FileChooser",
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}

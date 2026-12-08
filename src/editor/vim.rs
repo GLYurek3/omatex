@@ -2747,6 +2747,15 @@ impl Vim {
         }
     }
 
+    /// Move the menu selection by `delta` items (mouse wheel), without
+    /// wrapping around.
+    pub fn completion_step(&mut self, delta: i64) {
+        if let Some(m) = &mut self.completion {
+            let last = m.items.len().saturating_sub(1) as i64;
+            m.selected = (m.selected as i64 + delta).clamp(0, last) as usize;
+        }
+    }
+
     /// Accept the selected menu item (mouse click).
     pub fn completion_accept(&mut self, buf: &mut Buffer) {
         if self.mode == Mode::Insert {

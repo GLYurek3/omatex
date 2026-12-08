@@ -1627,13 +1627,19 @@ impl Workspace {
                 let (tx, rx) = channel();
                 let zenity = self.has_zenity;
                 std::thread::spawn(move || {
-                    let picked = rfd::FileDialog::new()
-                        .set_title("Add files to the project")
-                        .pick_files();
+                    // Without a portal, rfd cannot show a chooser: use zenity.
+                    // With one, a closed chooser means "cancel".
+                    let portal = !zenity || crate::util::file_portal_available();
+                    let picked = if portal {
+                        rfd::FileDialog::new()
+                            .set_title("Add files to the project")
+                            .pick_files()
+                    } else {
+                        None
+                    };
                     let paths = match picked {
                         Some(p) => p,
-                        None if zenity => {
-                            // Fallback when no portal file chooser answered.
+                        None if !portal => {
                             std::process::Command::new("zenity")
                                 .args([
                                     "--file-selection",

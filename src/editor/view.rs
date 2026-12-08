@@ -44,6 +44,15 @@ pub struct EditorView {
     pub marks: std::collections::BTreeMap<usize, (bool, String)>,
     /// First visible item of the completion menu.
     menu_top: usize,
+    /// Where the completion menu was drawn last frame.
+    menu_rect: Option<Rect>,
+    /// The mouse button went down on the completion menu: until it is
+    /// released, the text underneath must not react (no click, no drag).
+    menu_press: bool,
+    /// Wheel movement over the menu not yet turned into a step.
+    menu_scroll: f32,
+    /// The menu item the primary button went down on.
+    menu_press_item: Option<usize>,
 }
 
 pub struct EditorOutput {
@@ -67,6 +76,10 @@ impl EditorView {
             view_rows: 40,
             marks: Default::default(),
             menu_top: 0,
+            menu_rect: None,
+            menu_press: false,
+            menu_scroll: 0.0,
+            menu_press_item: None,
         }
     }
 
@@ -422,6 +435,19 @@ impl EditorView {
         );
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let on_scrollbar = pointer.is_some_and(|p| scrollbar_rect.contains(p));
+        // The completion menu sits on top of the text. A press that starts on
+        // it belongs to the menu, even if the pointer moves a little before
+        // the button is released (egui then sees a drag, which would
+        // otherwise reach the text below and move the cursor there).
+        let on_menu = |p: Option<Pos2>| self.menu_rect.zip(p).is_some_and(|(r, p)| r.contains(p));
+        let (any_down, press_origin) =
+            ui.input(|i| (i.pointer.any_down(), i.pointer.press_origin()));
+        if !any_down {
+            self.menu_press = false;
+        } else if on_menu(press_origin) {
+            self.menu_press = true;
+        }
+        let pointer_on_menu = on_menu(pointer);
         if resp.drag_started() && on_scrollbar {
             self.dragging_scrollbar = true;
         }
@@ -435,8 +461,9 @@ impl EditorView {
                 let frac = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
                 self.scroll_y = (frac * content_h - rect.height() * 0.5).clamp(0.0, max_scroll);
             }
-        } else if let Some(p) =
-            pointer.filter(|p| text_area(rect, scrollbar_w).contains(*p) || resp.dragged())
+        } else if !self.menu_press
+            && let Some(p) =
+                pointer.filter(|p| text_area(rect, scrollbar_w).contains(*p) || resp.dragged())
         {
             if resp.double_clicked() {
                 let pos = pos_at(self, ui, buf, p);
@@ -455,7 +482,26 @@ impl EditorView {
                 }
             }
         }
-        if resp.hovered() || resp.dragged() {
+        if pointer_on_menu && vim.completion().is_some() {
+            // The wheel over the menu moves through the items.
+            let dy = ui.input(|i| i.smooth_scroll_delta.y);
+            // Turning the wheel the other way starts afresh.
+            if dy * self.menu_scroll < 0.0 {
+                self.menu_scroll = 0.0;
+            }
+            self.menu_scroll += dy;
+            // About one wheel notch per item.
+            let step = 40.0;
+            while self.menu_scroll >= step {
+                self.menu_scroll -= step;
+                vim.completion_step(-1);
+            }
+            while self.menu_scroll <= -step {
+                self.menu_scroll += step;
+                vim.completion_step(1);
+            }
+        } else if resp.hovered() || resp.dragged() {
+            self.menu_scroll = 0.0;
             let dy = ui.input(|i| i.smooth_scroll_delta.y);
             if dy != 0.0 && !ui.input(|i| i.modifiers.command) {
                 self.scroll_y -= dy;
@@ -759,6 +805,7 @@ impl EditorView {
             };
             painter.rect_filled(thumb, 3.0, col);
         }
+        self.menu_rect = None;
         if let (Some(menu), Some((cx, cy))) = (vim.completion(), cursor_xy)
             && focused
             && active
@@ -852,6 +899,7 @@ impl EditorView {
             cy - height - 2.0
         };
         let frame = Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
+        self.menu_rect = Some(frame);
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(
@@ -867,21 +915,38 @@ impl EditorView {
             egui::StrokeKind::Inside,
         );
 
+        // An item is chosen by pressing and releasing the primary button on
+        // it, however long the press and however much the pointer wobbles
+        // inside the item.
+        let (pressed, released, pos) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+            )
+        });
         let mut clicked = None;
+        let mut pressed_item = None;
         for (k, it) in items.iter().enumerate() {
             let i = self.menu_top + k;
             let r = Rect::from_min_size(
                 egui::pos2(frame.left() + 3.0, frame.top() + 3.0 + k as f32 * row_h),
                 egui::vec2(frame.width() - 6.0, row_h),
             );
-            let resp = ui.interact(r, self.id.with(("completion", k)), Sense::click());
+            // Sensing drags too keeps a moving press on the menu.
+            let resp = ui.interact(r, self.id.with(("completion", k)), Sense::click_and_drag());
+            let inside = pos.is_some_and(|p| r.contains(p));
+            if pressed && inside {
+                pressed_item = Some(i);
+            }
+            let released_here = released && inside && self.menu_press_item == Some(i);
             let selected = i == menu.selected;
             if selected {
                 painter.rect_filled(r, 3.0, c.accent);
             } else if resp.hovered() {
                 painter.rect_filled(r, 3.0, c.raised);
             }
-            if resp.clicked() {
+            if resp.clicked() || released_here {
                 clicked = Some(i);
             }
             let (fg, dim) = if selected {
@@ -926,7 +991,13 @@ impl EditorView {
                 c.faint,
             );
         }
+        if pressed {
+            self.menu_press_item = pressed_item;
+        } else if released {
+            self.menu_press_item = None;
+        }
         if let Some(i) = clicked {
+            self.menu_press_item = None;
             vim.completion_select(i);
             vim.completion_accept(buf);
             self.request_focus = true;
@@ -986,5 +1057,182 @@ pub fn write_clipboard(ctx: &egui::Context, text: String) {
         .is_ok();
     if !ok {
         ctx.copy_text(text);
+    }
+}
+
+#[cfg(test)]
+mod menu_mouse_tests {
+    //! The completion menu covers text. Pointer input on it must never reach
+    //! the text underneath (which would move the cursor to another line).
+    use super::*;
+    use crate::theme::Palette;
+
+    struct Rig {
+        ctx: egui::Context,
+        view: EditorView,
+        vim: Vim,
+        buf: Buffer,
+        colors: Colors,
+        time: f64,
+    }
+
+    impl Rig {
+        fn new(text: &str) -> Self {
+            let mut vim = Vim::new();
+            vim.opts.unnamedplus = false;
+            Rig {
+                ctx: egui::Context::default(),
+                view: EditorView::new(Id::new("editor")),
+                vim,
+                buf: Buffer::from_str(text),
+                colors: Colors::from_palette(&Palette::fallback()),
+                time: 0.0,
+            }
+        }
+
+        fn frame(&mut self, dt: f64, events: Vec<egui::Event>) {
+            self.time += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let (view, vim, buf, c) = (&mut self.view, &mut self.vim, &mut self.buf, &self.colors);
+            let mut out = self.ctx.run_ui(input, |ui| {
+                view.show(ui, buf, vim, c, 14.0, true);
+            });
+            // No renderer here: drop the font texture updates.
+            out.textures_delta.clear();
+        }
+
+        fn keys(&mut self, s: &str) {
+            for ch in s.chars() {
+                let k = if ch == '\t' { Key::Tab } else { Key::Char(ch) };
+                self.vim.handle_key(&mut self.buf, k, &mut || None);
+            }
+        }
+
+        /// Open the `\sec` menu on a new line after line `line` (0-based)
+        /// and return the centre of menu item `item`.
+        fn open_menu(&mut self, line: usize, item: usize) -> Pos2 {
+            for _ in 0..3 {
+                self.frame(0.016, vec![]);
+            }
+            self.keys(&format!("{}Go\\sec\t", line + 1));
+            self.frame(0.016, vec![]);
+            self.frame(0.016, vec![]);
+            let n = self.vim.completion().expect("menu is open").items.len();
+            let r = self.view.menu_rect.expect("menu is drawn");
+            let shown = n.min(10) as f32;
+            let footer = if n > 10 { 0.8 } else { 0.0 };
+            let row_h = (r.height() - 6.0) / (shown + footer);
+            egui::pos2(r.left() + 30.0, r.top() + 3.0 + row_h * (item as f32 + 0.5))
+        }
+
+        fn button(&mut self, dt: f64, pos: Pos2, pressed: bool) {
+            self.frame(
+                dt,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+
+        fn moved(&mut self, dt: f64, pos: Pos2) {
+            self.frame(dt, vec![egui::Event::PointerMoved(pos)]);
+        }
+    }
+
+    const TEXT: &str = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\nm\nn\no\np";
+
+    fn check_accepted(rig: &Rig, line: usize, text: &str) {
+        assert_eq!(rig.vim.cursor.line, line, "the cursor left its line");
+        assert_eq!(rig.vim.mode(), Mode::Insert);
+        assert!(rig.vim.completion().is_none());
+        assert_eq!(rig.buf.line_string(line), text);
+    }
+
+    #[test]
+    fn a_wobbly_click_on_the_menu_accepts_the_item() {
+        let mut rig = Rig::new(TEXT);
+        let p = rig.open_menu(2, 3); // the 4th item is \subsection
+        rig.moved(0.016, p);
+        rig.button(0.016, p, true);
+        // The pointer drifts while the button is down: egui calls this a drag.
+        rig.moved(0.016, p + egui::vec2(9.0, 2.0));
+        rig.moved(0.016, p + egui::vec2(14.0, 3.0));
+        rig.button(0.016, p + egui::vec2(14.0, 3.0), false);
+        rig.frame(0.016, vec![]);
+        check_accepted(&rig, 3, "\\subsection{}");
+    }
+
+    #[test]
+    fn a_long_press_on_the_menu_accepts_the_item() {
+        let mut rig = Rig::new(TEXT);
+        let p = rig.open_menu(5, 1); // \section*
+        rig.moved(0.016, p);
+        rig.button(0.016, p, true);
+        rig.frame(1.5, vec![]);
+        rig.button(0.016, p, false);
+        rig.frame(0.016, vec![]);
+        check_accepted(&rig, 6, "\\section*");
+    }
+
+    #[test]
+    fn a_quick_click_on_the_menu_accepts_the_item() {
+        let mut rig = Rig::new(TEXT);
+        let p = rig.open_menu(0, 0);
+        rig.moved(0.016, p);
+        rig.button(0.016, p, true);
+        rig.button(0.05, p, false);
+        rig.frame(0.016, vec![]);
+        check_accepted(&rig, 1, "\\section{}");
+    }
+
+    #[test]
+    fn dragging_off_the_menu_does_not_touch_the_text() {
+        let mut rig = Rig::new(TEXT);
+        let p = rig.open_menu(2, 2);
+        let menu = rig.view.menu_rect.unwrap();
+        rig.moved(0.016, p);
+        rig.button(0.016, p, true);
+        // Drag well past the menu over the text, and let go there.
+        let away = egui::pos2(menu.right() + 200.0, menu.bottom() + 60.0);
+        rig.moved(0.016, p + egui::vec2(40.0, 30.0));
+        rig.moved(0.016, away);
+        rig.button(0.016, away, false);
+        rig.frame(0.016, vec![]);
+        assert_eq!(rig.vim.cursor.line, 3, "the cursor left its line");
+        assert_eq!(rig.vim.mode(), Mode::Insert);
+        assert_eq!(rig.buf.line_string(3), "\\sec");
+    }
+
+    #[test]
+    fn the_wheel_over_the_menu_moves_the_selection_not_the_text() {
+        let mut rig = Rig::new(TEXT);
+        let p = rig.open_menu(2, 4);
+        rig.moved(0.016, p);
+        let scroll_before = rig.view.scroll_y;
+        rig.frame(
+            0.016,
+            vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -1.0),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            }],
+        );
+        for _ in 0..30 {
+            rig.frame(0.016, vec![]);
+        }
+        assert_eq!(rig.vim.completion().unwrap().selected, 1);
+        assert_eq!(rig.view.scroll_y, scroll_before);
+        assert_eq!(rig.vim.cursor.line, 3);
     }
 }

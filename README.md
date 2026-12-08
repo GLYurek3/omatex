@@ -3,6 +3,7 @@
 An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), written in Rust.
 
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
+- **Import from zip**: bring in a project from Overleaf or anywhere else with **Import .zip**, or drop `.zip` files onto the home screen.
 - **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template.
 - **Project view**: file tree, a Vim editor and a live PDF preview with SyncTeX in both directions.
 - **History in git**: every project is a git repository. Changes are committed automatically every minute (you can change this), plus snapshots before risky operations. You can browse diffs, restore a version or download any version.
@@ -122,7 +123,16 @@ The indent width is the editor's (Settings, or `:set sw=4`). `:set noet` indents
 
 ## Home screen keys
 
-`j`/`k` move, `Enter`/`o` open, `/` searches, `n` creates a new project. Right-click a project for every action (rename, tags, copy, save as template, downloads, open folder, archive, trash).
+`j`/`k` move, `Enter`/`o` open, `/` searches, `n` creates a new project, `i` imports a `.zip`. Right-click a project for every action (rename, tags, copy, save as template, downloads, open folder, archive, trash).
+
+## Importing a zip
+
+**Import .zip** (or `i`, or dropping `.zip` files on the home screen) makes a new project from each archive, named after the zip file, with a fresh history.
+
+- If everything sits in one folder inside the zip, that folder is dropped.
+- The main file is the `.tex` with `\documentclass`, preferring `main.tex`, then the shallowest.
+- The engine follows a `% !TEX program = xelatex` line; `fontspec`, `unicode-math` or `polyglossia` mean XeLaTeX; otherwise your default engine is used.
+- Paths that would land outside the project, symlinks, `.git` folders and `__MACOSX`/`.DS_Store` clutter are left out. Archives over 20,000 files or 2 GB unpacked are refused, and a failed import leaves nothing behind.
 
 ## Where things live
 
