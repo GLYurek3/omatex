@@ -5,7 +5,8 @@ An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), writ
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
 - **Import from zip**: bring in a project from Overleaf or anywhere else with **Import .zip**, or drop `.zip` files onto the home screen.
 - **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template.
-- **Project view**: file tree, a Vim editor and a live PDF preview with SyncTeX in both directions.
+- **Project view**: file tree, a Vim editor and a live PDF preview with SyncTeX in both directions. Layouts as in Overleaf: split view, editor only, PDF only, or the PDF in a separate window.
+- **Spell checking** in English: misspelled words get a red underline; right-click one (or `z=`) for suggestions. Commands, math, labels, citations and file names are not checked.
 - **History in git**: every project is a git repository. Changes are committed automatically every minute (you can change this), plus snapshots before risky operations. You can browse diffs, restore a version or download any version.
 - **Follows Omarchy live**: colours from the current theme (made with Lumon in mind), the Omarchy monospace font, text size and corner rounding. Switching themes restyles the open window immediately.
 
@@ -14,8 +15,10 @@ An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), writ
 You need Rust, git, poppler and TeX Live with `latexmk`. On Omarchy:
 
 ```bash
-sudo pacman -S --needed rust git poppler texlive-bin texlive-binextra texlive-latexrecommended texlive-latexextra texlive-fontsrecommended
+sudo pacman -S --needed rust git poppler texlive-bin texlive-binextra texlive-latexrecommended texlive-latexextra texlive-fontsrecommended hunspell-en_us
 ```
+
+`hunspell-en_us` is the English dictionary for spell checking. Everything else works without it.
 
 Then build and install for your user. This writes `~/.local/bin/omatex`, a launcher entry and an icon, and needs no root:
 
@@ -40,6 +43,8 @@ omatex --list          print all projects
 | Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or the **Recompile** button. The ▾ menu has a clean rebuild, stop, and the main-document setting. |
 | Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project, through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
+| Layout | The **Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; use the Layout menu or double-click the PDF to get back. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
+| Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
 | PDF → code | Double-click in the PDF. |
 | Code → PDF | **Show in PDF**. |
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
@@ -61,6 +66,7 @@ The editor uses its own Vim engine. It supports:
   - Bracket objects also reach forward on the current line, so `ci{` on `\section{Old}` changes the title.
 - **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V gv`.
 - **Scrolling:** `Ctrl-d/u/f/b/e/y`, `zz zt zb`.
+- **Spelling:** `]s` and `[s` (next and previous misspelled word), `z=` (suggestions), `zg` (add the word to your dictionary).
 - **Quitting:** `ZZ ZQ`.
 - **Insert mode:** autoindent, plus `Ctrl-w`, `Ctrl-u`, `Ctrl-t` and `Ctrl-d` (also `Shift+Tab`). Tab completes and brackets close themselves; see [Completion and brackets](#completion-and-brackets).
 - **Ex commands:**
@@ -70,7 +76,7 @@ The editor uses its own Vim engine. It supports:
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
-  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), each with a `no…` form, and `sw=N`.
+  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `spell`, each with a `no…` form, and `sw=N`.
 - **Clipboard:**
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
   - `Ctrl+Shift+V` pastes.
@@ -108,6 +114,26 @@ When there is nothing to complete (at the start of a line, after a space) Tab in
 
 Both can be switched off in Settings (or with `:set noap`).
 
+## Spell checking
+
+OmaTeX checks the prose in `.tex` files against the system's English Hunspell dictionary (`hunspell-en_us`). Misspelled words get a red wavy underline. The word you are typing is left alone until you move off it.
+
+**Fixing a word:**
+- **Right-click** it, or put the cursor on it and press `z=`. A menu lists suggestions.
+- Click one, or pick it with `j`/`k` (or Tab, ↓, ↑) and **Enter**, or press its number. **Esc** closes the menu.
+- `u` undoes the replacement.
+- `]s` and `[s` jump to the next and previous misspelled word.
+
+**Adding a word:** The last row of the menu, or `zg`, adds the word to your personal dictionary, `~/.local/share/omatex/dictionary.txt`. It is one word per line and you can edit it by hand; changes are picked up the next time OmaTeX starts.
+
+**What is not checked:**
+- Command names, comments and math (`$…$`, `\[…\]`, `equation`, `align` and the like).
+- Verbatim and code: `\verb`, `verbatim`, `lstlisting`, `minted`, TikZ pictures.
+- Arguments that are not prose: labels, references, citations, file names, packages, colours, lengths, URLs.
+- Words with digits, all-capital acronyms such as `PDF`, and names with inner capitals such as `LaTeX`.
+
+**Settings:** turn checking off, or pick another installed English dictionary (such as `en_US-large`, `en_GB`), under **Check spelling in**. `:set nospell` turns it off in the open project until you leave it.
+
 ## Formatter
 
 The formatter tidies `.tex`, `.sty` and `.cls` files:
@@ -141,6 +167,7 @@ The indent width is the editor's (Settings, or `:set sw=4`). `:set noet` indents
 ~/.local/share/omatex/projects/<id>/files/         your sources: a normal git repository
 ~/.local/share/omatex/projects/<id>/build/         latexmk output (PDF, logs, SyncTeX)
 ~/.local/share/omatex/templates/<id>/              your templates
+~/.local/share/omatex/dictionary.txt               your spelling dictionary
 ~/.config/omatex/config.toml                       settings
 ```
 

@@ -27,7 +27,8 @@ struct Snapshot {
 
 pub struct Buffer {
     lines: Vec<Line>,
-    /// Increments on every modification (including undo/redo); never goes back.
+    /// Changes on every modification (including undo/redo); never goes back.
+    /// Unique across all buffers, so caches keyed by it cannot mix up files.
     version: u64,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -38,6 +39,12 @@ pub struct Buffer {
 }
 
 const UNDO_LIMIT: usize = 1000;
+
+/// A version number no buffer has had yet.
+fn next_version() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 impl Default for Buffer {
     fn default() -> Self {
@@ -54,7 +61,7 @@ impl Buffer {
             .collect();
         Self {
             lines,
-            version: 1,
+            version: next_version(),
             undo: Vec::new(),
             redo: Vec::new(),
             changed_since_checkpoint: false,
@@ -235,7 +242,7 @@ impl Buffer {
     }
 
     fn bump(&mut self) {
-        self.version += 1;
+        self.version = next_version();
         self.dirty = true;
     }
 

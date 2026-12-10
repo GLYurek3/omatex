@@ -53,6 +53,14 @@ pub struct EditorView {
     menu_scroll: f32,
     /// The menu item the primary button went down on.
     menu_press_item: Option<usize>,
+    /// The current mouse press is ignored until all buttons are released:
+    /// typing happened during it, or the window lost focus (the release may
+    /// never arrive).
+    mouse_held_off: bool,
+    /// `mouse_held_off` as of this frame, for the completion menu.
+    mouse_blocked: bool,
+    /// Row height as of the last frame.
+    row_h: f32,
 }
 
 pub struct EditorOutput {
@@ -80,7 +88,15 @@ impl EditorView {
             menu_press: false,
             menu_scroll: 0.0,
             menu_press_item: None,
+            mouse_held_off: false,
+            mouse_blocked: false,
+            row_h: 0.0,
         }
+    }
+
+    #[cfg(test)]
+    fn row_h_for_tests(&self) -> f32 {
+        self.row_h
     }
 
     pub fn focus(&mut self) {
@@ -332,7 +348,11 @@ impl EditorView {
         // Clicking a toolbar button or the PDF clears focus; when no other
         // widget (a text field) holds it, the keyboard belongs to the editor.
         let nobody = ui.memory(|m| m.focused().is_none());
-        if resp.clicked() || resp.drag_started() || (active && (self.request_focus || nobody)) {
+        // Only real mouse clicks count: egui also reports Space/Enter on a
+        // focused widget as a click (`clicked()`), which here would move the
+        // cursor to the mouse pointer on every space typed.
+        let mouse_clicked = resp.clicked_by(egui::PointerButton::Primary);
+        if mouse_clicked || resp.drag_started() || (active && (self.request_focus || nobody)) {
             ui.memory_mut(|m| m.request_focus(self.id));
         }
         let focused = ui.memory(|m| m.has_focus(self.id));
@@ -366,6 +386,7 @@ impl EditorView {
             .ctx()
             .fonts_mut(|f| (f.row_height(&font), f.glyph_width(&font, 'M')));
         let row_h = (row_h * 1.2).round();
+        self.row_h = row_h;
         let digits = (buf.line_count().max(1) as f32).log10().floor() as usize + 1;
         let show_numbers = vim.opts.number || vim.opts.relative_number;
         let gutter_w = if show_numbers {
@@ -399,6 +420,11 @@ impl EditorView {
             let events = ui.input(|i| i.events.clone());
             let keys = Self::translate(&events, vim.mode());
             if !keys.is_empty() {
+                // Typing wins over the mouse: a press still held now (or a
+                // release that never arrived) is ignored.
+                if ui.input(|i| i.pointer.any_down()) {
+                    self.mouse_held_off = true;
+                }
                 // Give Vim the current viewport before it handles H/M/L, ^D...
                 self.ensure_wrap(buf, cols, vim.opts.wrap);
                 let top = self.line_of_row((self.scroll_y / row_h).floor() as usize).0;
@@ -448,7 +474,29 @@ impl EditorView {
             self.menu_press = true;
         }
         let pointer_on_menu = on_menu(pointer);
-        if resp.drag_started() && on_scrollbar {
+        // A press held while typing, or one whose release was lost when
+        // focus went elsewhere, must not leave the cursor following the
+        // pointer. A new press starts afresh.
+        let (any_pressed, focus_lost) = ui.input(|i| {
+            (
+                i.pointer.any_pressed(),
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::WindowFocused(false))),
+            )
+        });
+        if any_pressed {
+            self.mouse_held_off = false;
+        }
+        if focus_lost {
+            self.mouse_held_off = true;
+        }
+        let blocked = self.mouse_held_off;
+        self.mouse_blocked = blocked;
+        if !any_down {
+            self.mouse_held_off = false;
+        }
+        if resp.drag_started() && on_scrollbar && !blocked {
             self.dragging_scrollbar = true;
         }
         if !ui.input(|i| i.pointer.primary_down()) {
@@ -462,13 +510,14 @@ impl EditorView {
                 self.scroll_y = (frac * content_h - rect.height() * 0.5).clamp(0.0, max_scroll);
             }
         } else if !self.menu_press
+            && !blocked
             && let Some(p) =
                 pointer.filter(|p| text_area(rect, scrollbar_w).contains(*p) || resp.dragged())
         {
             if resp.double_clicked() {
                 let pos = pos_at(self, ui, buf, p);
                 vim.select_word_at(buf, pos);
-            } else if resp.clicked() || resp.drag_started() {
+            } else if mouse_clicked || resp.drag_started() {
                 let pos = pos_at(self, ui, buf, p);
                 vim.click(buf, pos);
             } else if resp.dragged() {
@@ -480,6 +529,17 @@ impl EditorView {
                 } else if p.y > rect.bottom() - row_h {
                     self.scroll_y += row_h * 0.5;
                 }
+            }
+        }
+        // Right-click on a misspelled word: suggestions.
+        if !blocked
+            && !self.menu_press
+            && resp.secondary_clicked()
+            && let Some(p) = pointer.filter(|p| text_area(rect, scrollbar_w).contains(*p))
+        {
+            let pos = pos_at(self, ui, buf, p);
+            if vim.open_spell_menu(buf, pos, true) {
+                ui.memory_mut(|m| m.request_focus(self.id));
             }
         }
         if pointer_on_menu && vim.completion().is_some() {
@@ -559,6 +619,13 @@ impl EditorView {
         let cursor_line = vim.cursor.line;
         // Where the cursor was drawn (left edge, row top), for the menu.
         let mut cursor_xy: Option<(f32, f32)> = None;
+        // Misspelled words per visible line, and where the spelling menu's
+        // word starts on screen.
+        let mut spell_lines: std::collections::HashMap<usize, Vec<(usize, usize, String)>> =
+            Default::default();
+        let spell_on = vim.speller().is_some();
+        let spell_menu_at = vim.spell_menu().map(|m| (m.line, m.start));
+        let mut spell_anchor: Option<(f32, f32)> = None;
         let mut row = first_row;
         while row < last_row {
             let (line, seg) = self.line_of_row(row);
@@ -710,6 +777,48 @@ impl EditorView {
 
             painter.galley(egui::pos2(text_x0, gy), galley.clone(), c.fg);
 
+            // Misspelled words: a wavy underline. The word being typed is
+            // left alone until the cursor leaves it.
+            if spell_on {
+                let words = spell_lines
+                    .entry(line)
+                    .or_insert_with(|| vim.misspelled_on(buf, line));
+                for (a, b, _) in words.iter() {
+                    let (a2, b2) = ((*a).max(s), (*b).min(e));
+                    if a2 >= b2 {
+                        continue;
+                    }
+                    let typing = matches!(mode, Mode::Insert | Mode::Replace)
+                        && vim.cursor.line == line
+                        && vim.cursor.col >= *a
+                        && vim.cursor.col <= *b;
+                    if typing {
+                        continue;
+                    }
+                    let x0 = text_x0 + Self::x_of(&galley, a2 - s);
+                    let x1 = text_x0 + Self::x_of(&galley, b2 - s);
+                    let base = y + row_h - 2.5;
+                    let step = 2.0;
+                    let mut pts = Vec::new();
+                    let mut x = x0;
+                    let mut up = true;
+                    while x < x1 {
+                        pts.push(egui::pos2(x, if up { base - 1.2 } else { base + 1.2 }));
+                        x += step;
+                        up = !up;
+                    }
+                    pts.push(egui::pos2(x1, if up { base - 1.2 } else { base + 1.2 }));
+                    painter.add(egui::Shape::line(pts, Stroke::new(1.2, c.error)));
+                }
+            }
+            if let Some((ml, mc)) = spell_menu_at
+                && ml == line
+                && mc >= s
+                && (mc < e || (is_last_seg && mc <= e))
+            {
+                spell_anchor = Some((text_x0 + Self::x_of(&galley, mc - s), y));
+            }
+
             // Cursor
             let cur = vim.cursor;
             let on_this_row =
@@ -812,6 +921,16 @@ impl EditorView {
         {
             let menu = menu.clone();
             self.completion_menu(ui, buf, vim, &menu, c, &font, rect, (cx, cy), row_h, char_w);
+        }
+        if let (Some(menu), Some(at)) = (vim.spell_menu(), spell_anchor)
+            && active
+        {
+            let menu = menu.clone();
+            self.spell_menu_ui(ui, buf, vim, &menu, c, &font, rect, at, row_h, char_w);
+        } else if spell_menu_at.is_some() && spell_anchor.is_none() {
+            // Its word scrolled out of sight: a hidden menu must not keep
+            // eating keys.
+            vim.close_spell_menu();
         }
         if !focused && active {
             // Thin top border to hint the editor can be focused.
@@ -936,7 +1055,7 @@ impl EditorView {
             // Sensing drags too keeps a moving press on the menu.
             let resp = ui.interact(r, self.id.with(("completion", k)), Sense::click_and_drag());
             let inside = pos.is_some_and(|p| r.contains(p));
-            if pressed && inside {
+            if pressed && inside && !self.mouse_blocked {
                 pressed_item = Some(i);
             }
             let released_here = released && inside && self.menu_press_item == Some(i);
@@ -946,7 +1065,9 @@ impl EditorView {
             } else if resp.hovered() {
                 painter.rect_filled(r, 3.0, c.raised);
             }
-            if resp.clicked() || released_here {
+            if (resp.clicked_by(egui::PointerButton::Primary) && !self.mouse_blocked)
+                || released_here
+            {
                 clicked = Some(i);
             }
             let (fg, dim) = if selected {
@@ -1000,6 +1121,169 @@ impl EditorView {
             self.menu_press_item = None;
             vim.completion_select(i);
             vim.completion_accept(buf);
+            self.request_focus = true;
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+impl EditorView {
+    /// The spelling suggestions under the word (above it if there is no
+    /// room): numbered replacements, then "Add to dictionary".
+    #[allow(clippy::too_many_arguments)]
+    fn spell_menu_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        buf: &mut Buffer,
+        vim: &mut Vim,
+        menu: &crate::editor::vim::SpellMenu,
+        c: &Colors,
+        font: &FontId,
+        rect: Rect,
+        (ax, ay): (f32, f32),
+        row_h: f32,
+        char_w: f32,
+    ) {
+        let mut labels: Vec<String> = menu
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, w)| {
+                if i < 9 {
+                    format!("{}  {w}", i + 1)
+                } else {
+                    format!("   {w}")
+                }
+            })
+            .collect();
+        let add_key = menu.items.len() + 1;
+        labels.push(if add_key <= 9 {
+            format!("{add_key}  + Add \"{}\" to dictionary", menu.word)
+        } else {
+            format!("   + Add \"{}\" to dictionary", menu.word)
+        });
+        let header = if menu.items.is_empty() {
+            Some(if menu.misspelled {
+                "No suggestions".to_string()
+            } else {
+                "Spelled correctly".to_string()
+            })
+        } else {
+            None
+        };
+        let footer = "j/k or Tab · Enter · Esc";
+        let pad = char_w * 0.8;
+        let cols = labels
+            .iter()
+            .map(|l| l.chars().count())
+            .chain(header.iter().map(|h| h.chars().count()))
+            .max()
+            .unwrap_or(0) as f32;
+        let footer_w = footer.chars().count() as f32 * char_w * 0.75 + pad * 2.0;
+        let width = (cols * char_w + pad * 2.0)
+            .max(footer_w)
+            .max(char_w * 16.0)
+            .min(rect.width() - 8.0);
+        let head_rows = if header.is_some() { 1.0 } else { 0.0 };
+        let height = (labels.len() as f32 + head_rows + 0.8) * row_h + 6.0;
+        let x = (ax - pad)
+            .min(rect.right() - width - 4.0)
+            .max(rect.left() + 4.0);
+        let below = ay + row_h + 2.0;
+        let y = if below + height <= rect.bottom() || ay - height - 2.0 < rect.top() {
+            below
+        } else {
+            ay - height - 2.0
+        };
+        let frame = Rect::from_min_size(egui::pos2(x, y), egui::vec2(width, height));
+        self.menu_rect = Some(frame);
+
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(
+            frame.translate(egui::vec2(2.0, 3.0)),
+            4.0,
+            Color32::from_black_alpha(60),
+        );
+        painter.rect_filled(frame, 4.0, c.deep);
+        painter.rect_stroke(
+            frame,
+            4.0,
+            Stroke::new(1.0, c.border),
+            egui::StrokeKind::Inside,
+        );
+        let top = frame.top() + 3.0 + head_rows * row_h;
+        if let Some(h) = &header {
+            painter.text(
+                egui::pos2(frame.left() + pad, frame.top() + 3.0 + row_h * 0.5),
+                egui::Align2::LEFT_CENTER,
+                h,
+                font.clone(),
+                c.faint,
+            );
+        }
+
+        let (pressed, released, pos) = ui.input(|i| {
+            (
+                i.pointer.primary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.interact_pos(),
+            )
+        });
+        let mut clicked = None;
+        let mut pressed_item = None;
+        let add_row = labels.len() - 1;
+        for (i, label) in labels.iter().enumerate() {
+            let r = Rect::from_min_size(
+                egui::pos2(frame.left() + 3.0, top + i as f32 * row_h),
+                egui::vec2(frame.width() - 6.0, row_h),
+            );
+            let resp = ui.interact(r, self.id.with(("spell", i)), Sense::click_and_drag());
+            let inside = pos.is_some_and(|p| r.contains(p));
+            if pressed && inside && !self.mouse_blocked {
+                pressed_item = Some(i);
+            }
+            let released_here = released && inside && self.menu_press_item == Some(i);
+            let selected = i == menu.selected;
+            if selected {
+                painter.rect_filled(r, 3.0, c.accent);
+            } else if resp.hovered() {
+                painter.rect_filled(r, 3.0, c.raised);
+            }
+            if (resp.clicked_by(egui::PointerButton::Primary) && !self.mouse_blocked)
+                || released_here
+            {
+                clicked = Some(i);
+            }
+            let color = if selected {
+                c.on_accent
+            } else if i == add_row {
+                c.dim
+            } else {
+                c.fg
+            };
+            painter.text(
+                egui::pos2(r.left() + pad - 3.0, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                label,
+                font.clone(),
+                color,
+            );
+        }
+        painter.text(
+            egui::pos2(frame.left() + pad, frame.bottom() - 3.0 - row_h * 0.4),
+            egui::Align2::LEFT_CENTER,
+            footer,
+            FontId::monospace(font.size * 0.75),
+            c.faint,
+        );
+        if pressed {
+            self.menu_press_item = pressed_item;
+        } else if released {
+            self.menu_press_item = None;
+        }
+        if let Some(i) = clicked {
+            self.menu_press_item = None;
+            vim.spell_menu_accept(buf, i);
             self.request_focus = true;
             ui.ctx().request_repaint();
         }
@@ -1234,5 +1518,344 @@ mod menu_mouse_tests {
         assert_eq!(rig.vim.completion().unwrap().selected, 1);
         assert_eq!(rig.view.scroll_y, scroll_before);
         assert_eq!(rig.vim.cursor.line, 3);
+    }
+}
+
+#[cfg(test)]
+mod typing_mouse_tests {
+    //! Typing (Space and Enter included) and stuck buttons must not move the
+    //! cursor to wherever the mouse pointer happens to be; real clicks must.
+    use super::*;
+    use crate::theme::Palette;
+
+    struct Rig {
+        ctx: egui::Context,
+        view: EditorView,
+        vim: Vim,
+        buf: Buffer,
+        colors: Colors,
+        time: f64,
+    }
+
+    impl Rig {
+        fn new(text: &str) -> Self {
+            let mut vim = Vim::new();
+            vim.opts.unnamedplus = false;
+            let mut r = Rig {
+                ctx: egui::Context::default(),
+                view: EditorView::new(Id::unique("editor")),
+                vim,
+                buf: Buffer::from_str(text),
+                colors: Colors::from_palette(&Palette::fallback()),
+                time: 0.0,
+            };
+            for _ in 0..3 {
+                r.frame(0.016, vec![]);
+            }
+            r
+        }
+
+        fn frame(&mut self, dt: f64, events: Vec<egui::Event>) {
+            self.time += dt;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let (view, vim, buf, c) = (&mut self.view, &mut self.vim, &mut self.buf, &self.colors);
+            let mut out = self.ctx.run_ui(input, |ui| {
+                view.show(ui, buf, vim, c, 14.0, true);
+            });
+            out.textures_delta.clear();
+        }
+
+        /// Type through the window, as the keyboard does.
+        fn typed(&mut self, dt: f64, text: &str) {
+            for ch in text.chars() {
+                self.frame(dt, vec![egui::Event::Text(ch.to_string())]);
+            }
+        }
+
+        fn button(&mut self, dt: f64, pos: Pos2, pressed: bool) {
+            self.frame(
+                dt,
+                vec![egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                }],
+            );
+        }
+
+        fn moved(&mut self, dt: f64, pos: Pos2) {
+            self.frame(dt, vec![egui::Event::PointerMoved(pos)]);
+        }
+
+        /// A point in the middle of the text on `line`.
+        fn point_on(&self, line: usize) -> Pos2 {
+            let r = self.ctx.content_rect();
+            let row_h = self.view.row_h_for_tests();
+            egui::pos2(r.left() + 120.0, r.top() + row_h * (line as f32 + 0.5))
+        }
+    }
+
+    const TEXT: &str = "first line\nsecond line\nthird line\nfourth line";
+
+    fn click_with(r: &mut Rig, pos: Pos2, button: egui::PointerButton) {
+        for pressed in [true, false] {
+            r.frame(
+                0.05,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        r.frame(0.05, vec![]);
+    }
+
+    #[test]
+    fn right_click_a_misspelled_word_and_pick_a_suggestion() {
+        let dir = tempfile::tempdir().unwrap();
+        let Ok(sp) = crate::spell::Spell::load("en_US", &dir.path().join("w.txt")) else {
+            return;
+        };
+        let mut r = Rig::new("I will recieve it\nall fine here");
+        r.vim.spell = Some(std::rc::Rc::new(sp));
+        r.vim.spell_file = true;
+        r.frame(0.05, vec![]);
+        let y = r.point_on(0).y;
+        let left = r.ctx.content_rect().left();
+        // Right-clicks on correct words open nothing; on "recieve" they do.
+        let mut opened = None;
+        for x in (0..400).step_by(4) {
+            click_with(
+                &mut r,
+                egui::pos2(left + x as f32, y),
+                egui::PointerButton::Secondary,
+            );
+            if let Some(m) = r.vim.spell_menu() {
+                opened = Some((x, m.clone()));
+                break;
+            }
+        }
+        let (x, m) = opened.expect("no menu opened");
+        assert!(x > 0);
+        assert_eq!((m.word.as_str(), m.start), ("recieve", 7));
+        assert_eq!(r.vim.cursor, Pos::new(0, 7));
+        assert_eq!(r.buf.line_string(0), "I will recieve it");
+        // Click the suggestion "receive" in the menu.
+        let i = m.items.iter().position(|w| w == "receive").unwrap();
+        let frame = r.view.menu_rect.expect("menu drawn");
+        let row_h = r.view.row_h_for_tests();
+        let p = egui::pos2(
+            frame.center().x,
+            frame.top() + 3.0 + (i as f32 + 0.5) * row_h,
+        );
+        click_with(&mut r, p, egui::PointerButton::Primary);
+        assert_eq!(r.buf.line_string(0), "I will receive it");
+        assert!(r.vim.spell_menu().is_none());
+        assert_eq!(r.vim.cursor, Pos::new(0, 7));
+        // A menu whose word scrolls out of sight closes.
+        r.vim.spell_menu_accept(&mut r.buf, usize::MAX);
+        r.buf = Buffer::from_str(&format!("I will recieve it{}", "\nline".repeat(200)));
+        r.frame(0.05, vec![]);
+        assert!(r.vim.speller().is_some());
+        r.vim.cursor = Pos::new(0, 8);
+        r.frame(0.05, key_events(egui::Key::Z, Some("z")));
+        r.frame(0.05, key_events(egui::Key::Equals, Some("=")));
+        assert!(r.vim.spell_menu().is_some());
+        // Scroll the text with the wheel, away from the menu.
+        let far = egui::pos2(r.ctx.content_rect().right() - 60.0, r.point_on(20).y);
+        r.moved(0.05, far);
+        for _ in 0..10 {
+            r.frame(
+                0.016,
+                vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -10.0),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Wheel,
+                }],
+            );
+        }
+        for _ in 0..30 {
+            r.frame(0.016, vec![]);
+        }
+        assert!(r.view.scroll_y > 100.0);
+        assert!(r.vim.spell_menu().is_none(), "a hidden menu stayed open");
+        // A right-click on a correct word does nothing.
+        let p1 = r.point_on(1);
+        click_with(&mut r, p1, egui::PointerButton::Secondary);
+        assert!(r.vim.spell_menu().is_none());
+    }
+
+    /// A key as the window delivers it: the key press, plus its text.
+    fn key_events(key: egui::Key, text: Option<&str>) -> Vec<egui::Event> {
+        let mut v = vec![egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }];
+        if let Some(t) = text {
+            v.push(egui::Event::Text(t.to_string()));
+        }
+        v
+    }
+
+    #[test]
+    fn space_and_enter_in_insert_mode_do_not_move_the_cursor_to_the_pointer() {
+        let mut r = Rig::new(TEXT);
+        r.typed(0.1, "A");
+        // The pointer rests over line 2 and has not been touched for a while.
+        let p = r.point_on(2);
+        r.moved(0.1, p);
+        r.frame(2.0, vec![]);
+        r.typed(1.0, "ab");
+        r.frame(1.0, key_events(egui::Key::Space, Some(" ")));
+        r.typed(1.0, "cd");
+        assert_eq!(
+            r.vim.cursor.line, 0,
+            "Space moved the cursor to the pointer"
+        );
+        assert_eq!(r.buf.line_string(0), "first lineab cd");
+        r.frame(1.0, key_events(egui::Key::Enter, None));
+        r.typed(1.0, "ef");
+        assert_eq!(
+            r.vim.cursor.line, 1,
+            "Enter moved the cursor to the pointer"
+        );
+        assert_eq!(r.buf.line_string(1), "ef");
+        assert_eq!(r.buf.line_string(3), "third line");
+    }
+
+    /// Insert mode at the end of line 0, with the pointer resting on line 2.
+    fn typing_on_line_0() -> (Rig, Pos2) {
+        let mut r = Rig::new(TEXT);
+        r.typed(0.1, "A");
+        let p = r.point_on(2);
+        r.moved(0.1, p);
+        r.typed(0.12, "xyz");
+        assert_eq!((r.vim.cursor.line, r.vim.mode()), (0, Mode::Insert));
+        (r, p)
+    }
+
+    #[test]
+    fn a_click_right_after_typing_moves_the_cursor() {
+        let (mut r, p) = typing_on_line_0();
+        r.button(0.08, p, true);
+        r.button(0.04, p, false);
+        r.typed(0.12, "!");
+        assert_eq!(r.vim.cursor.line, 2);
+        assert_eq!(r.buf.line_string(0), "first linexyz");
+        assert!(r.buf.line_string(2).contains('!'));
+    }
+
+    #[test]
+    fn a_click_after_a_pause_still_moves_the_cursor() {
+        let (mut r, p) = typing_on_line_0();
+        r.frame(1.0, vec![]);
+        r.button(0.016, p, true);
+        r.button(0.05, p, false);
+        r.frame(0.016, vec![]);
+        assert_eq!(r.vim.cursor.line, 2);
+        // Clicking straight away again works too (no typing in between).
+        let q = r.point_on(1);
+        r.moved(0.1, q);
+        r.button(0.016, q, true);
+        r.button(0.05, q, false);
+        r.frame(0.016, vec![]);
+        assert_eq!(r.vim.cursor.line, 1);
+    }
+
+    #[test]
+    fn a_drag_after_a_pause_still_selects() {
+        let mut r = Rig::new(TEXT);
+        r.frame(1.0, vec![]);
+        let (a, b) = (r.point_on(1), r.point_on(3));
+        r.moved(0.016, a);
+        r.button(0.016, a, true);
+        for k in 1..=10 {
+            r.moved(0.016, a + (b - a) * (k as f32 / 10.0));
+        }
+        r.button(0.05, b, false);
+        r.frame(0.016, vec![]);
+        assert_eq!(r.vim.cursor.line, 3);
+        assert!(matches!(r.vim.mode(), Mode::Visual | Mode::VisualLine));
+    }
+
+    #[test]
+    fn typing_ends_a_held_press() {
+        let mut r = Rig::new(TEXT);
+        r.frame(1.0, vec![]);
+        // Click on line 1 to put the cursor there, then type with the button
+        // still held (a palm resting on the touchpad after a tap-and-drag).
+        r.typed(0.1, "i");
+        r.frame(1.0, vec![]);
+        let a = r.point_on(1);
+        r.moved(0.016, a);
+        r.button(0.016, a, true);
+        r.typed(0.1, "Q");
+        let line = r.vim.cursor.line;
+        r.moved(0.05, r.point_on(3));
+        r.typed(0.1, "R");
+        r.moved(0.05, r.point_on(0));
+        r.typed(0.1, "S");
+        assert_eq!(r.vim.cursor.line, line, "the cursor followed the pointer");
+        assert!(
+            r.buf.line_string(line).contains("QRS"),
+            "{:?}",
+            r.buf.line_string(line)
+        );
+        // After letting go, the next click works normally.
+        r.button(0.05, r.point_on(0), false);
+        r.frame(1.0, vec![]);
+        let c = r.point_on(2);
+        r.moved(0.016, c);
+        r.button(0.016, c, true);
+        r.button(0.05, c, false);
+        r.frame(0.016, vec![]);
+        assert_eq!(r.vim.cursor.line, 2);
+    }
+
+    #[test]
+    fn a_release_lost_while_unfocused_does_not_glue_the_cursor_to_the_pointer() {
+        let mut r = Rig::new(TEXT);
+        r.typed(0.1, "i");
+        r.frame(1.0, vec![]);
+        let a = r.point_on(1);
+        r.moved(0.016, a);
+        r.button(0.016, a, true);
+        r.button(0.05, a, false);
+        r.frame(1.0, vec![]);
+        assert_eq!(r.vim.cursor.line, 1);
+        r.button(0.016, a, true);
+        // The window loses focus before the release arrives (a workspace
+        // switch, a dialog): the release is never delivered.
+        r.frame(0.05, vec![egui::Event::WindowFocused(false)]);
+        r.frame(2.0, vec![egui::Event::WindowFocused(true)]);
+        r.moved(0.05, r.point_on(3));
+        r.frame(1.0, vec![]);
+        r.typed(0.1, "Z");
+        r.moved(0.05, r.point_on(0));
+        r.frame(1.0, vec![]);
+        r.typed(0.1, "Y");
+        assert_eq!(r.vim.cursor.line, 1, "the cursor followed the pointer");
+        assert!(
+            r.buf.line_string(1).contains("ZY"),
+            "{:?}",
+            r.buf.line_string(1)
+        );
     }
 }

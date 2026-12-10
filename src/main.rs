@@ -9,6 +9,7 @@ mod home;
 mod import;
 mod pdf;
 mod project;
+mod spell;
 mod templates;
 mod theme;
 mod util;

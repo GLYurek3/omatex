@@ -16,6 +16,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 walkdir = "2"
 regex = "1"
 rfd = "0.18"
+spellbook = "0.4"
 
 [dev-dependencies]
 tempfile = "3"

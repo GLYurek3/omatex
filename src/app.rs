@@ -336,6 +336,43 @@ impl OmatexApp {
                 changed |= ui
                     .checkbox(&mut s.autopairs, "Close brackets automatically: ( [ {")
                     .changed();
+                let dicts = crate::spell::dictionaries();
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(&mut s.spell_check, "Check spelling in")
+                        .on_hover_text(
+                            "Misspelled words in .tex files get a red underline. Right-click one, \
+                             or press z= on it, for suggestions. ]s and [s jump between them, \
+                             zg adds a word to your dictionary.",
+                        )
+                        .changed();
+                    ui.add_enabled_ui(s.spell_check && !dicts.is_empty(), |ui| {
+                        egui::ComboBox::from_id_salt("spell-dict")
+                            .selected_text(crate::spell::label(&s.spell_dict))
+                            .show_ui(ui, |ui| {
+                                for (code, _) in &dicts {
+                                    changed |= ui
+                                        .selectable_value(
+                                            &mut s.spell_dict,
+                                            code.clone(),
+                                            crate::spell::label(code),
+                                        )
+                                        .changed();
+                                }
+                            });
+                    });
+                });
+                if s.spell_check && !dicts.iter().any(|(c, _)| *c == s.spell_dict) {
+                    ui.label(
+                        RichText::new(if dicts.is_empty() {
+                            "No English dictionary found. Install it with: omarchy pkg add hunspell-en_us"
+                        } else {
+                            "That dictionary is no longer installed; pick another."
+                        })
+                        .small()
+                        .color(c.error),
+                    );
+                }
                 changed |= ui
                     .checkbox(
                         &mut s.tab_complete,

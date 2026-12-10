@@ -84,10 +84,14 @@ pub enum ScrollTo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Save,
-    Quit { force: bool },
+    Quit {
+        force: bool,
+    },
     SaveQuit,
     Compile,
     OpenFile(String),
+    /// `:layout [split|editor|pdf|window]`
+    Layout(String),
     Clipboard(String),
     ScrollCursor(ScrollTo),
     ScrollLines(i64),
@@ -106,6 +110,8 @@ pub struct Opts {
     pub autopairs: bool,
     /// Tab completes commands, environments, labels, citations and files.
     pub complete: bool,
+    /// Underline misspelled words (`:set spell`).
+    pub spell: bool,
 }
 
 impl Default for Opts {
@@ -119,6 +125,7 @@ impl Default for Opts {
             unnamedplus: true,
             autopairs: true,
             complete: true,
+            spell: true,
         }
     }
 }
@@ -230,6 +237,12 @@ enum Simple {
     ScrollPage(bool),
     ScrollLine(bool),
     Z(ScrollTo),
+    /// `]s` / `[s`
+    SpellJump(bool),
+    /// `z=`
+    SpellSuggest,
+    /// `zg`
+    SpellGood,
     SaveQuit,
     QuitForce,
     SetMark(char),
@@ -266,6 +279,27 @@ struct InsertSession {
     keys: Vec<Key>,
 }
 
+/// Suggestions for one word (`z=` or a right-click).
+#[derive(Clone, Debug)]
+pub struct SpellMenu {
+    pub word: String,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    /// Replacements; the row after them adds the word to the dictionary.
+    pub items: Vec<String>,
+    pub selected: usize,
+    /// The word is misspelled (otherwise only "add" makes little sense).
+    pub misspelled: bool,
+}
+
+impl SpellMenu {
+    /// Rows: the suggestions, then "Add to dictionary".
+    pub fn rows(&self) -> usize {
+        self.items.len() + 1
+    }
+}
+
 pub struct Vim {
     mode: Mode,
     pub cursor: Pos,
@@ -295,6 +329,12 @@ pub struct Vim {
     completion: Option<Completion>,
     /// Labels, citations, files and definitions of the project, for Tab.
     pub index: std::rc::Rc<ProjectIndex>,
+    /// The spell checker, once loaded (`None` while loading or turned off).
+    pub spell: Option<std::rc::Rc<crate::spell::Spell>>,
+    /// The open file is prose worth checking (TeX source).
+    pub spell_file: bool,
+    spell_states: crate::spell::StateCache,
+    spell_menu: Option<SpellMenu>,
     marks: HashMap<char, Pos>,
     top_line: usize,
     view_rows: usize,
@@ -991,6 +1031,13 @@ fn parse(keys: &[Key], visual: bool) -> Parse {
                 Some(Key::Char('z')) | Some(Key::Char('.')) => Some(Simple::Z(ScrollTo::Center)),
                 Some(Key::Char('t')) | Some(Key::Enter) => Some(Simple::Z(ScrollTo::Top)),
                 Some(Key::Char('b')) | Some(Key::Char('-')) => Some(Simple::Z(ScrollTo::Bottom)),
+                Some(Key::Char('=')) => Some(Simple::SpellSuggest),
+                Some(Key::Char('g')) => Some(Simple::SpellGood),
+                Some(_) => return Parse::Invalid,
+            },
+            ']' | '[' => match keys.get(i + 1) {
+                None => return Parse::Incomplete,
+                Some(Key::Char('s')) => Some(Simple::SpellJump(matches!(k, Key::Char(']')))),
                 Some(_) => return Parse::Invalid,
             },
             'Z' => match keys.get(i + 1) {
@@ -1058,6 +1105,10 @@ impl Vim {
             insert: InsertSession::default(),
             completion: None,
             index: Default::default(),
+            spell: None,
+            spell_file: false,
+            spell_states: Default::default(),
+            spell_menu: None,
             marks: HashMap::new(),
             top_line: 0,
             view_rows: 40,
@@ -1157,6 +1208,7 @@ impl Vim {
     pub fn reset_for_buffer(&mut self, cursor: Pos) {
         self.mode = Mode::Normal;
         self.pending.clear();
+        self.spell_menu = None;
         self.cursor = cursor;
         self.want_col = cursor.col;
         self.recording = None;
@@ -1170,6 +1222,7 @@ impl Vim {
     pub fn click(&mut self, buf: &Buffer, p: Pos) {
         self.pending.clear();
         self.completion = None;
+        self.spell_menu = None;
         if matches!(self.mode, Mode::Visual | Mode::VisualLine | Mode::Command) {
             if self.mode == Mode::Command {
                 self.cmdline.clear();
@@ -1230,6 +1283,9 @@ impl Vim {
     }
 
     fn key(&mut self, buf: &mut Buffer, key: Key, clip: &mut dyn FnMut() -> Option<String>) {
+        if self.spell_menu.is_some() && self.spell_menu_key(buf, &key) {
+            return;
+        }
         match self.mode {
             Mode::Insert | Mode::Replace => self.insert_key(buf, key),
             Mode::Command => self.command_key(buf, key, clip),
@@ -2573,6 +2629,21 @@ impl Vim {
                 }
             }
             Simple::Z(to) => self.effects.push(Effect::ScrollCursor(to)),
+            Simple::SpellJump(fwd) => {
+                self.spell_jump(buf, fwd, n);
+            }
+            Simple::SpellSuggest => {
+                self.open_spell_menu(buf, c, false);
+            }
+            Simple::SpellGood => {
+                if self.speller().is_none() {
+                    self.set_message("Spell checking is off (:set spell)", true);
+                } else if let Some((_, _, w)) = self.spell_word_at(buf, c) {
+                    self.add_to_dictionary(&w);
+                } else {
+                    self.set_message("No word to add here", true);
+                }
+            }
             Simple::SaveQuit => self.effects.push(Effect::SaveQuit),
             Simple::QuitForce => self.effects.push(Effect::Quit { force: true }),
             Simple::SetMark(m) => {
@@ -2728,6 +2799,234 @@ impl Vim {
     // ------------------------------------------------------------ completion
 
     /// The open completion menu, if any.
+    // ------------------------------------------------------------ spelling
+
+    /// The checker, when spelling is on for this file.
+    pub fn speller(&self) -> Option<std::rc::Rc<crate::spell::Spell>> {
+        if self.opts.spell && self.spell_file {
+            self.spell.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Misspelled words of `line`: `(start, end, word)`.
+    pub fn misspelled_on(&mut self, buf: &Buffer, line: usize) -> Vec<(usize, usize, String)> {
+        let Some(sp) = self.speller() else {
+            return Vec::new();
+        };
+        let states = self.spell_states.get(buf);
+        let Some(st) = states.get(line) else {
+            return Vec::new();
+        };
+        let st = st.clone();
+        crate::spell::misspelled(&sp, buf.line(line), &st)
+    }
+
+    /// The checkable word at `p`: `(start, end, word)`.
+    fn spell_word_at(&mut self, buf: &Buffer, p: Pos) -> Option<(usize, usize, String)> {
+        let st = self.spell_states.get(buf).get(p.line)?.clone();
+        let mut st = st;
+        let line = buf.line(p.line);
+        crate::spell::words(line, &mut st)
+            .into_iter()
+            .find(|&(a, b)| p.col >= a && p.col < b.max(a + 1))
+            .map(|(a, b)| (a, b, line[a..b].iter().collect()))
+    }
+
+    pub fn spell_menu(&self) -> Option<&SpellMenu> {
+        self.spell_menu.as_ref()
+    }
+
+    /// Open the suggestions for the word at `p`. With `only_misspelled`
+    /// (a right-click) nothing opens on a correct word. Returns whether a
+    /// menu opened.
+    pub fn open_spell_menu(&mut self, buf: &Buffer, p: Pos, only_misspelled: bool) -> bool {
+        let Some(sp) = self.speller() else {
+            if !only_misspelled {
+                self.set_message("Spell checking is off (:set spell)", true);
+            }
+            return false;
+        };
+        let Some((a, b, word)) = self.spell_word_at(buf, p) else {
+            if !only_misspelled {
+                self.set_message("No word to check here", true);
+            }
+            return false;
+        };
+        let misspelled = !sp.is_correct(&word);
+        if only_misspelled && !misspelled {
+            return false;
+        }
+        let items = sp.suggest(&word, 8);
+        // Leave insert or visual mode: the menu is a normal-mode tool.
+        if matches!(self.mode, Mode::Insert | Mode::Replace) {
+            self.finish_insert_plain(buf);
+        }
+        self.completion = None;
+        self.click(buf, Pos::new(p.line, a));
+        if !misspelled && items.is_empty() {
+            self.set_message(format!("\"{word}\" is spelled correctly"), false);
+        }
+        self.spell_menu = Some(SpellMenu {
+            word,
+            line: p.line,
+            start: a,
+            end: b,
+            items,
+            selected: 0,
+            misspelled,
+        });
+        true
+    }
+
+    pub fn close_spell_menu(&mut self) {
+        self.spell_menu = None;
+    }
+
+    pub fn spell_menu_select(&mut self, i: usize) {
+        if let Some(m) = &mut self.spell_menu {
+            m.selected = i.min(m.rows() - 1);
+        }
+    }
+
+    /// Use row `i` of the menu: a replacement, or add the word.
+    pub fn spell_menu_accept(&mut self, buf: &mut Buffer, i: usize) {
+        let Some(m) = self.spell_menu.take() else {
+            return;
+        };
+        // The text may have changed since the menu opened.
+        let now: String = buf
+            .line(m.line.min(buf.last_line()))
+            .get(m.start..m.end)
+            .map(|c| c.iter().collect())
+            .unwrap_or_default();
+        if m.line > buf.last_line() || now != m.word {
+            self.set_message("The word changed; try again", true);
+            return;
+        }
+        if i < m.items.len() {
+            let new = &m.items[i];
+            buf.checkpoint(self.cursor);
+            buf.delete(Pos::new(m.line, m.start), Pos::new(m.line, m.end));
+            buf.insert(Pos::new(m.line, m.start), new);
+            self.cursor = Pos::new(m.line, m.start);
+            self.want_col = m.start;
+            self.set_message(format!("\"{}\" → \"{new}\"", m.word), false);
+        } else if i == m.items.len() {
+            self.add_to_dictionary(&m.word);
+        }
+    }
+
+    fn add_to_dictionary(&mut self, word: &str) {
+        let Some(sp) = self.spell.clone() else {
+            return;
+        };
+        match sp.add_word(word) {
+            Ok(()) => self.set_message(format!("Added \"{word}\" to your dictionary"), false),
+            Err(e) => self.set_message(e, true),
+        }
+    }
+
+    /// Keys while the suggestions are open. Returns true when used up.
+    fn spell_menu_key(&mut self, buf: &mut Buffer, key: &Key) -> bool {
+        let Some(m) = &self.spell_menu else {
+            return false;
+        };
+        let rows = m.rows();
+        let sel = m.selected;
+        match key {
+            Key::Down | Key::Tab | Key::Ctrl('n') | Key::Char('j') => {
+                self.spell_menu_select((sel + 1) % rows);
+                true
+            }
+            Key::Up | Key::BackTab | Key::Ctrl('p') | Key::Char('k') => {
+                self.spell_menu_select((sel + rows - 1) % rows);
+                true
+            }
+            Key::Enter => {
+                self.spell_menu_accept(buf, sel);
+                true
+            }
+            Key::Char(d @ '1'..='9') => {
+                let i = *d as usize - '1' as usize;
+                if i < rows {
+                    self.spell_menu_accept(buf, i);
+                } else {
+                    self.spell_menu = None;
+                }
+                true
+            }
+            Key::Esc | Key::Ctrl('c') | Key::Ctrl('[') | Key::Char('q') => {
+                self.spell_menu = None;
+                true
+            }
+            _ => {
+                // Anything else closes the menu and does its usual job.
+                self.spell_menu = None;
+                false
+            }
+        }
+    }
+
+    /// `]s` / `[s`: the next / previous misspelled word, wrapping around.
+    fn spell_jump(&mut self, buf: &Buffer, fwd: bool, n: usize) {
+        if self.speller().is_none() {
+            self.set_message("Spell checking is off (:set spell)", true);
+            return;
+        }
+        let lines = buf.line_count();
+        for _ in 0..n {
+            let c = self.cursor;
+            let mut found = None;
+            let mut wrapped = false;
+            for k in 0..=lines {
+                let l = if fwd {
+                    (c.line + k) % lines
+                } else {
+                    (c.line + lines - k % lines) % lines
+                };
+                if k > 0 && ((fwd && l <= c.line) || (!fwd && l >= c.line)) {
+                    wrapped = true;
+                }
+                let words = self.misspelled_on(buf, l);
+                let pick = if fwd {
+                    words.into_iter().find(|w| k > 0 || w.0 > c.col)
+                } else {
+                    words.into_iter().rev().find(|w| k > 0 || w.0 < c.col)
+                };
+                if let Some(w) = pick {
+                    // The start line comes round again at the end.
+                    if k == lines && ((fwd && w.0 > c.col) || (!fwd && w.0 < c.col)) {
+                        break;
+                    }
+                    found = Some((l, w.0));
+                    break;
+                }
+            }
+            match found {
+                Some((l, col)) => {
+                    if wrapped {
+                        self.set_message(
+                            if fwd {
+                                "search hit BOTTOM, continuing at TOP"
+                            } else {
+                                "search hit TOP, continuing at BOTTOM"
+                            },
+                            false,
+                        );
+                    }
+                    self.cursor = Pos::new(l, col);
+                    self.want_col = col;
+                }
+                None => {
+                    self.set_message("No misspelled words", false);
+                    return;
+                }
+            }
+        }
+    }
+
     pub fn completion(&self) -> Option<&Completion> {
         self.completion
             .as_ref()
@@ -3246,6 +3545,9 @@ impl Vim {
                 }
                 _ => self.format_and_report(buf),
             },
+            "layout" | "Layout" => self
+                .effects
+                .push(Effect::Layout(arg_nobang.trim().to_string())),
             "make" | "compile" | "Make" | "latex" | "VimtexCompile" => {
                 self.effects.push(Effect::Compile)
             }
@@ -3339,6 +3641,7 @@ impl Vim {
                         | "hlsearch"
                         | "ap"
                         | "autopairs"
+                        | "spell"
                 ) =>
             {
                 (n, false)
@@ -3352,6 +3655,10 @@ impl Vim {
             "et" | "expandtab" => self.opts.expandtab = on,
             "hls" | "hlsearch" => self.hlsearch = on,
             "ap" | "autopairs" => self.opts.autopairs = on,
+            "spell" => {
+                self.opts.spell = on;
+                self.spell_menu = None;
+            }
             "sw" | "shiftwidth" | "ts" | "tabstop" | "sts" | "softtabstop" => {
                 match val.and_then(|v| v.parse::<usize>().ok()) {
                     Some(v) if v > 0 && v <= 16 => self.opts.shiftwidth = v,
@@ -3888,6 +4195,11 @@ mod tests {
         assert!(!t.v.opts.relative_number);
         t.keys(":bogus<CR>");
         assert!(t.v.message().unwrap().1);
+        assert_eq!(
+            t.keys(":layout pdf<CR>"),
+            vec![Effect::Layout("pdf".into())]
+        );
+        assert_eq!(t.keys(":layout<CR>"), vec![Effect::Layout(String::new())]);
     }
 
     #[test]
@@ -4002,6 +4314,128 @@ mod tests {
         assert_eq!(vim_to_regex("\\<word\\>"), "\\bword\\b");
         assert_eq!(vim_to_regex("f(x)"), "f\\(x\\)");
         assert_eq!(vim_replacement("[&] \\1 $"), "[${0}] ${1} $$");
+    }
+
+    /// A Vim on a TeX file with the system's en_US dictionary, or None when
+    /// it is not installed.
+    fn spelled(text: &str) -> Option<(T, tempfile::TempDir)> {
+        let dir = tempfile::tempdir().unwrap();
+        let sp = crate::spell::Spell::load("en_US", &dir.path().join("words.txt")).ok()?;
+        let mut t = T::new(text);
+        t.v.spell = Some(std::rc::Rc::new(sp));
+        t.v.spell_file = true;
+        Some((t, dir))
+    }
+
+    #[test]
+    fn spell_jumps_wrap_and_skip_tex() {
+        let Some((mut t, _d)) =
+            spelled("\\section{Intro} teh cat\n\\label{sec:qwzx} fine $wrold$\nall good recieve")
+        else {
+            return;
+        };
+        assert_eq!(t.v.misspelled_on(&t.b, 1), vec![]);
+        t.keys("]s");
+        assert_eq!(t.cur(), (0, 16));
+        t.keys("]s");
+        assert_eq!(t.cur(), (2, 9));
+        t.keys("]s");
+        assert_eq!(t.cur(), (0, 16));
+        assert!(t.v.message().unwrap().0.contains("BOTTOM"));
+        t.keys("[s");
+        assert_eq!(t.cur(), (2, 9));
+        t.keys("gg2]s");
+        assert_eq!(t.cur(), (2, 9));
+        t.keys(":set nospell<CR>]s");
+        assert_eq!(t.cur(), (2, 9));
+        assert!(t.v.message().unwrap().1);
+        t.keys(":set spell<CR>");
+        t.v.spell_file = false;
+        t.keys("gg]s");
+        assert_eq!(t.cur(), (0, 0));
+    }
+
+    #[test]
+    fn spell_suggestions_replace_and_undo() {
+        let Some((mut t, _d)) = spelled("I will recieve it") else {
+            return;
+        };
+        t.keys("w");
+        t.keys("w");
+        t.keys("ll");
+        t.keys("z=");
+        let m = t.v.spell_menu().expect("menu").clone();
+        assert_eq!((m.word.as_str(), m.start, m.end), ("recieve", 7, 14));
+        assert!(m.misspelled);
+        let i = m.items.iter().position(|w| w == "receive").unwrap();
+        assert_eq!(t.cur(), (0, 7));
+        for _ in 0..i {
+            t.keys("j");
+        }
+        t.keys("<CR>");
+        assert_eq!(t.text(), "I will receive it");
+        assert!(t.v.spell_menu().is_none());
+        t.keys("u");
+        assert_eq!(t.text(), "I will recieve it");
+        // Digits pick a row; Esc closes; other keys close and still work.
+        t.keys("z=1");
+        assert_ne!(t.text(), "I will recieve it");
+        t.keys("u");
+        t.keys("z=<Esc>");
+        assert!(t.v.spell_menu().is_none());
+        assert_eq!(t.text(), "I will recieve it");
+        t.keys("z=x");
+        assert!(t.v.spell_menu().is_none());
+        assert_eq!(t.text(), "I will ecieve it");
+        // On a correct word z= says so; on math there is no word.
+        let Some((mut t, _d)) = spelled("fine $x$") else {
+            return;
+        };
+        t.keys("z=");
+        assert!(t.v.spell_menu().is_none_or(|m| !m.misspelled));
+        t.keys("<Esc>$z=");
+        assert!(t.v.spell_menu().is_none());
+        assert!(t.v.message().unwrap().1);
+    }
+
+    #[test]
+    fn spell_menu_rejects_a_stale_word() {
+        let Some((mut t, _d)) = spelled("teh end") else {
+            return;
+        };
+        t.keys("z=");
+        assert!(t.v.spell_menu().is_some());
+        t.b.insert(Pos::new(0, 0), "x");
+        t.v.spell_menu_accept(&mut t.b, 0);
+        assert_eq!(t.text(), "xteh end");
+        assert!(t.v.message().unwrap().1);
+    }
+
+    #[test]
+    fn zg_adds_to_the_personal_dictionary() {
+        let Some((mut t, d)) = spelled("Omatexian rocks") else {
+            return;
+        };
+        assert_eq!(t.v.misspelled_on(&t.b, 0).len(), 1);
+        t.keys("zg");
+        assert!(t.v.misspelled_on(&t.b, 0).is_empty());
+        assert_eq!(
+            std::fs::read_to_string(d.path().join("words.txt")).unwrap(),
+            "Omatexian\n"
+        );
+        // The last row of the menu does the same.
+        let Some((mut t, d)) = spelled("Blorptastic day") else {
+            return;
+        };
+        t.keys("z=");
+        let rows = t.v.spell_menu().unwrap().rows();
+        t.v.spell_menu_accept(&mut t.b, rows - 1);
+        assert!(t.v.misspelled_on(&t.b, 0).is_empty());
+        assert!(
+            std::fs::read_to_string(d.path().join("words.txt"))
+                .unwrap()
+                .contains("Blorptastic")
+        );
     }
 }
 

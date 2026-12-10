@@ -74,6 +74,58 @@ impl Engine {
     }
 }
 
+/// How a project's editor and PDF are arranged (as in Overleaf's Layout menu).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Layout {
+    /// Editor and PDF side by side.
+    #[default]
+    Split,
+    EditorOnly,
+    PdfOnly,
+    /// The editor fills this window; the PDF has a window of its own.
+    PdfWindow,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 4] = [
+        Layout::Split,
+        Layout::EditorOnly,
+        Layout::PdfOnly,
+        Layout::PdfWindow,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Layout::Split => "Split view",
+            Layout::EditorOnly => "Editor only",
+            Layout::PdfOnly => "PDF only",
+            Layout::PdfWindow => "PDF in a separate window",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Layout::Split => "Editor and PDF side by side",
+            Layout::EditorOnly => "Hide the PDF; the editor gets the full width",
+            Layout::PdfOnly => "Hide the file tree and editor; the PDF gets the full width",
+            Layout::PdfWindow => {
+                "Open the PDF in its own window, e.g. for a second monitor.\nClosing that window brings the PDF back to the split view."
+            }
+        }
+    }
+
+    /// The `:layout` argument.
+    pub fn short(self) -> &'static str {
+        match self {
+            Layout::Split => "split",
+            Layout::EditorOnly => "editor",
+            Layout::PdfOnly => "pdf",
+            Layout::PdfWindow => "window",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -97,6 +149,12 @@ pub struct Settings {
     pub autopairs: bool,
     /// Tab completes commands, environments, labels, citations and files.
     pub tab_complete: bool,
+    /// Editor/PDF arrangement in a project.
+    pub layout: Layout,
+    /// Underline misspelled words in TeX files.
+    pub spell_check: bool,
+    /// Hunspell dictionary code, e.g. `en_US`.
+    pub spell_dict: String,
 }
 
 impl Default for Settings {
@@ -115,6 +173,9 @@ impl Default for Settings {
             format_on_save: false,
             autopairs: true,
             tab_complete: true,
+            layout: Layout::Split,
+            spell_check: true,
+            spell_dict: "en_US".to_string(),
         }
     }
 }
@@ -140,5 +201,41 @@ impl Settings {
         }
         let text = toml::to_string_pretty(self).map_err(std::io::Error::other)?;
         crate::util::write_atomic(&path, text.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn layout_is_saved_and_old_configs_default_to_split() {
+        for l in Layout::ALL {
+            let s = Settings {
+                layout: l,
+                ..Settings::default()
+            };
+            let text = toml::to_string_pretty(&s).unwrap();
+            assert_eq!(
+                toml::from_str::<Settings>(&text).unwrap().layout,
+                l,
+                "{text}"
+            );
+        }
+        let old: Settings = toml::from_str("autocommit = true\n").unwrap();
+        assert_eq!(old.layout, Layout::Split);
+        let s = Settings {
+            layout: Layout::PdfWindow,
+            ..Settings::default()
+        };
+        assert!(
+            toml::to_string(&s)
+                .unwrap()
+                .contains("layout = \"pdf-window\"")
+        );
+        // The :layout names are distinct.
+        let mut names: Vec<_> = Layout::ALL.iter().map(|l| l.short()).collect();
+        names.dedup();
+        assert_eq!(names.len(), 4);
     }
 }

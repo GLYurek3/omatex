@@ -9,7 +9,7 @@ use eframe::egui::{self, Color32, RichText, TextureHandle};
 
 use crate::app::{JobMsg, Shared, ToastKind};
 use crate::compile::{self, CompileResult, Level, StopHandle};
-use crate::config::{Engine, Settings};
+use crate::config::{Engine, Layout, Settings};
 use crate::editor::buffer::{Buffer, Pos};
 use crate::editor::complete::ProjectIndex;
 use crate::editor::view::EditorView;
@@ -121,6 +121,12 @@ pub struct Workspace {
     vim: Vim,
     view: EditorView,
     pdf: PdfViewer,
+    /// The right pane's share of the window width, kept when the window is
+    /// resized or the pane comes back after another layout.
+    right_frac: Option<f32>,
+    /// Window width last frame, and whether the right pane was shown.
+    last_win_w: f32,
+    right_shown: bool,
     compile_rx: Option<Receiver<CompileResult>>,
     compile_stop: StopHandle,
     compile_started: Instant,
@@ -139,6 +145,8 @@ pub struct Workspace {
     file_check_at: Instant,
     closed: bool,
     upload_rx: Option<Receiver<Vec<PathBuf>>>,
+    /// The last dictionary error shown, so it is shown once.
+    spell_error: Option<String>,
     has_zenity: bool,
 }
 
@@ -198,6 +206,13 @@ fn file_icon(name: &str, is_dir: bool, open: bool) -> &'static str {
 }
 
 /// Files the LaTeX formatter understands.
+/// Files whose prose is spell checked: TeX documents, not packages.
+fn is_prose_source(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "tex" | "ltx"))
+}
+
 fn is_tex_source(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
@@ -244,6 +259,9 @@ impl Workspace {
             vim: Vim::new(),
             view: EditorView::new(egui::Id::unique(("editor", &project.id))),
             pdf: PdfViewer::new(ctx),
+            right_frac: None,
+            last_win_w: 0.0,
+            right_shown: false,
             compile_rx: None,
             compile_stop: StopHandle::default(),
             compile_started: Instant::now(),
@@ -262,6 +280,7 @@ impl Workspace {
             file_check_at: Instant::now(),
             closed: false,
             upload_rx: None,
+            spell_error: None,
             has_zenity: Path::new("/usr/bin/zenity").exists(),
             project,
         };
@@ -301,10 +320,42 @@ impl Workspace {
         self.vim.opts.unnamedplus = s.clipboard_unnamedplus;
         self.vim.opts.autopairs = s.autopairs;
         self.vim.opts.complete = s.tab_complete;
+        self.vim.opts.spell = s.spell_check;
         self.pdf.set_tint(s.pdf_theme_colors.then_some(Tint {
             paper: c.bg,
             ink: c.fg,
         }));
+    }
+
+    /// Hand the shared dictionary to the editor once it has loaded.
+    fn poll_spell(&mut self, ctx: &egui::Context, code: &str) {
+        if !self.vim.opts.spell {
+            return;
+        }
+        match crate::spell::shared(code) {
+            crate::spell::Status::Ready(s) => {
+                if self
+                    .vim
+                    .spell
+                    .as_ref()
+                    .is_none_or(|old| !std::rc::Rc::ptr_eq(old, &s))
+                {
+                    self.vim.spell = Some(s);
+                    ctx.request_repaint();
+                }
+            }
+            crate::spell::Status::Loading => {
+                self.vim.spell = None;
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            crate::spell::Status::Failed(e) => {
+                self.vim.spell = None;
+                if self.spell_error.as_deref() != Some(e.as_str()) {
+                    self.vim.set_message(e.clone(), true);
+                    self.spell_error = Some(e);
+                }
+            }
+        }
     }
 
     pub fn on_settings_changed(&mut self, s: &Settings, c: &Colors) {
@@ -923,6 +974,7 @@ impl Workspace {
         self.poll_git(&ctx, sh);
         self.poll_history();
         self.poll_index(&ctx);
+        self.poll_spell(&ctx, &sh.settings.spell_dict);
         if let Some(rx) = &self.upload_rx
             && let Ok(paths) = rx.try_recv()
         {
@@ -1011,6 +1063,10 @@ impl Workspace {
         }
 
         let c = sh.colors.clone();
+        let layout = sh.settings.layout;
+        let pdf_only = layout == Layout::PdfOnly;
+        // A layout change asked for this frame (menu, :layout, PDF window).
+        let mut want_layout: Option<Layout> = None;
         let bar_frame = egui::Frame::new()
             .fill(c.panel)
             .inner_margin(egui::Margin::symmetric(10, 6));
@@ -1018,8 +1074,13 @@ impl Workspace {
         // ---------------------------------------------------------------- top bar
         egui::Panel::top("ws-top").frame(bar_frame).show(ui, |ui| {
             ui.horizontal(|ui| {
+                // A narrow window (e.g. beside the PDF window) gets icon-only
+                // buttons so the bar does not overlap itself.
+                let compact = ui.available_width() < 1060.0;
+                let pick =
+                    |full: &'static str, short: &'static str| if compact { short } else { full };
                 if ui
-                    .button("⏴ Projects")
+                    .button(pick("⏴ Projects", "⏴"))
                     .on_hover_text("Back to all projects (:q)")
                     .clicked()
                 {
@@ -1027,9 +1088,19 @@ impl Workspace {
                 }
                 ui.separator();
                 let name = RichText::new(&self.project.meta.name).strong().color(c.fg);
-                if ui
-                    .add(egui::Label::new(name).sense(egui::Sense::click()))
-                    .on_hover_text("Click to rename")
+                let name_w = if compact { 140.0 } else { 320.0 };
+                let name_resp = ui
+                    .scope(|ui| {
+                        ui.set_max_width(name_w);
+                        ui.add(
+                            egui::Label::new(name)
+                                .sense(egui::Sense::click())
+                                .truncate(),
+                        )
+                    })
+                    .inner;
+                if name_resp
+                    .on_hover_text(format!("{}\nClick to rename", self.project.meta.name))
                     .clicked()
                 {
                     self.modal = Some(Modal::RenameProject {
@@ -1040,7 +1111,7 @@ impl Workspace {
                     if ui.button("⚙").on_hover_text("Settings").clicked() {
                         *sh.show_settings = !*sh.show_settings;
                     }
-                    ui.menu_button("⬇ Download", |ui| {
+                    ui.menu_button(pick("⬇ Download", "⬇"), |ui| {
                         if ui.button("Source (.zip)").clicked() {
                             self.export_zip(sh);
                             ui.close();
@@ -1061,8 +1132,36 @@ impl Workspace {
                             util::open_external(&self.files);
                             ui.close();
                         }
-                    });
-                    let hist = ui.selectable_label(self.right == RightPane::History, "🕓 History");
+                    })
+                    .response
+                    .on_hover_text("Download the source or the PDF");
+                    ui.menu_button("Layout", |ui| {
+                        ui.label(RichText::new("Layout").small().color(c.dim));
+                        for l in Layout::ALL {
+                            if ui
+                                .selectable_label(layout == l, l.label())
+                                .on_hover_text(l.hint())
+                                .clicked()
+                            {
+                                want_layout = Some(l);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new(":layout split · editor · pdf · window")
+                                .small()
+                                .color(c.faint),
+                        );
+                    })
+                    .response
+                    .on_hover_text(format!("Layout: {}", layout.label()));
+                    let hist = ui
+                        .selectable_label(
+                            self.right == RightPane::History,
+                            pick("🕓 History", "🕓"),
+                        )
+                        .on_hover_text("Version history");
                     if hist.clicked() {
                         self.right = if self.right == RightPane::History {
                             RightPane::Pdf
@@ -1074,7 +1173,7 @@ impl Workspace {
                         }
                     }
                     if ui
-                        .button("✔ Commit")
+                        .button(pick("✔ Commit", "✔"))
                         .on_hover_text("Record a named version now")
                         .clicked()
                     {
@@ -1167,11 +1266,12 @@ impl Workspace {
                     let compiling = self.compile_rx.is_some();
                     let label = if compiling {
                         format!(
-                            "⟳ Compiling… {:.0}s",
+                            "{}{:.0}s",
+                            pick("⟳ Compiling… ", "⟳ "),
                             self.compile_started.elapsed().as_secs_f32()
                         )
                     } else {
-                        "▶ Recompile".to_string()
+                        pick("▶ Recompile", "▶").to_string()
                     };
                     let btn = egui::Button::new(RichText::new(label).color(c.on_accent).strong())
                         .fill(c.accent);
@@ -1180,11 +1280,7 @@ impl Workspace {
                         .on_hover_text("Ctrl+Enter · :w compiles too")
                         .clicked()
                     {
-                        if compiling {
-                            self.compile_queued = true;
-                        } else {
-                            self.start_compile();
-                        }
+                        self.recompile_clicked();
                     }
                 });
             });
@@ -1220,43 +1316,85 @@ impl Workspace {
         }
 
         // ---------------------------------------------------------------- tree
-        egui::Panel::left("ws-tree")
-            .resizable(true)
-            .default_size(220.0)
-            .min_size(140.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(c.panel)
-                    .inner_margin(egui::Margin::symmetric(6, 8)),
-            )
-            .show(ui, |ui| {
-                self.tree_panel(ui, &ctx, sh, &c);
-            });
+        if !pdf_only {
+            egui::Panel::left("ws-tree")
+                .resizable(true)
+                .default_size(220.0)
+                .min_size(140.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(c.panel)
+                        .inner_margin(egui::Margin::symmetric(6, 8)),
+                )
+                .show(ui, |ui| {
+                    self.tree_panel(ui, &ctx, sh, &c);
+                });
+        }
 
         // ---------------------------------------------------------------- right pane
+        // History takes the PDF's place; with no PDF pane it opens on the right.
+        let show_right = layout == Layout::Split || (self.right == RightPane::History && !pdf_only);
         let avail_w = ui.available_width();
-        egui::Panel::right("ws-right")
-            .resizable(true)
-            .default_size((avail_w * 0.48).max(300.0))
-            .min_size(220.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(c.deep)
-                    .inner_margin(egui::Margin::ZERO),
-            )
-            .show(ui, |ui| match self.right {
-                RightPane::Pdf => self.pdf_pane(ui, &ctx, &c),
-                RightPane::History => self.history_pane(ui, sh, &c),
-            });
+        let win_w = ctx.content_rect().width();
+        // Re-apply the remembered share when the window changed size or the
+        // pane reappears; otherwise the user's dragged width stands.
+        let reflow = (win_w - self.last_win_w).abs() > 0.5 || !self.right_shown;
+        self.last_win_w = win_w;
+        self.right_shown = show_right;
+        if show_right {
+            let mut panel = egui::Panel::right("ws-right")
+                .resizable(true)
+                .default_size((avail_w * 0.48).max(300.0))
+                .min_size(220.0);
+            if reflow {
+                // Until the user drags it, the PDF gets 45% of the window.
+                let f = self.right_frac.unwrap_or(0.45);
+                let max = (avail_w - 200.0).max(220.0);
+                panel = panel.exact_size((f * win_w).clamp(220.0, max));
+            }
+            let resp = panel
+                .frame(
+                    egui::Frame::new()
+                        .fill(c.deep)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(ui, |ui| match self.right {
+                    RightPane::Pdf => {
+                        if let Some(l) = self.pdf_pane(ui, &ctx, &c, layout) {
+                            want_layout = Some(l);
+                        }
+                    }
+                    RightPane::History => self.history_pane(ui, sh, &c),
+                });
+            if win_w > 0.0 {
+                self.right_frac = Some(resp.response.rect.width() / win_w);
+            }
+        }
+
+        // ---------------------------------------------------------------- PDF only
+        if pdf_only {
+            egui::CentralPanel::no_frame()
+                .frame(egui::Frame::new().fill(c.deep))
+                .show(ui, |ui| match self.right {
+                    RightPane::Pdf => {
+                        if let Some(l) = self.pdf_pane(ui, &ctx, &c, layout) {
+                            want_layout = Some(l);
+                        }
+                    }
+                    RightPane::History => self.history_pane(ui, sh, &c),
+                });
+        }
 
         // ---------------------------------------------------------------- editor
-        egui::CentralPanel::no_frame().show(ui, |ui| {
+        if !pdf_only {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
             let active = self.modal.is_none() && !*sh.show_settings;
             let font = sh.settings.editor_font_size;
             let cur = self.current.clone();
             let mut effects = Vec::new();
             let mut edited = false;
             self.vim.can_format = cur.as_deref().is_some_and(is_tex_source);
+        self.vim.spell_file = cur.as_deref().is_some_and(is_prose_source);
             match cur.as_ref().and_then(|c| self.docs.get_mut(c)) {
                 Some(Doc::Text { buf, .. }) => {
                     // Errors and warnings from the last compile, for the gutter.
@@ -1358,6 +1496,22 @@ impl Workspace {
                         self.start_compile();
                     }
                     Effect::Compile => self.start_compile(),
+                    Effect::Layout(arg) => {
+                        if arg.is_empty() {
+                            self.vim.set_message(format!("layout={}", layout.short()), false);
+                        } else if let Some(l) =
+                            Layout::ALL.into_iter().find(|l| l.short() == arg.to_lowercase())
+                        {
+                            want_layout = Some(l);
+                        } else {
+                            self.vim.set_message(
+                                format!(
+                                    "E475: Invalid argument: {arg} (use split, editor, pdf or window)"
+                                ),
+                                true,
+                            );
+                        }
+                    }
                     Effect::Quit { .. } | Effect::SaveQuit => {
                         let _ = self.save_all();
                         action = WsAction::Home;
@@ -1386,12 +1540,55 @@ impl Workspace {
                 }
             }
         });
+        }
+
+        // ---------------------------------------------------------------- PDF window
+        if layout == Layout::PdfWindow && want_layout.is_none() {
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("{} — PDF — OmaTeX", self.project.meta.name))
+                .with_app_id("omatex")
+                .with_inner_size([820.0, 1000.0])
+                .with_min_inner_size([320.0, 240.0]);
+            let req = ctx.show_viewport_immediate(
+                egui::ViewportId::from_hash_of("omatex-pdf-window"),
+                builder,
+                |ui, _class| {
+                    // Closing the window docks the PDF again.
+                    if ui.input(|i| i.viewport().close_requested()) {
+                        return Some(Layout::Split);
+                    }
+                    let ctx = ui.ctx().clone();
+                    ui.painter().rect_filled(ui.max_rect(), 0.0, c.deep);
+                    self.pdf_pane(ui, &ctx, &c, Layout::PdfWindow)
+                },
+            );
+            if req.is_some() {
+                want_layout = req;
+            }
+        }
+
+        if let Some(l) = want_layout
+            && l != sh.settings.layout
+        {
+            sh.settings.layout = l;
+            sh.settings_changed = true;
+            ctx.request_repaint();
+        }
 
         self.modals(&ctx, sh, &c);
         if matches!(action, WsAction::Home) {
             self.stash_cursor();
         }
         action
+    }
+
+    /// The Recompile button: compile now, or once more after the running one.
+    fn recompile_clicked(&mut self) {
+        if self.compile_rx.is_some() {
+            self.compile_queued = true;
+        } else {
+            self.start_compile();
+        }
     }
 
     fn status_line(&mut self, ui: &mut egui::Ui, c: &Colors) {
@@ -1639,25 +1836,23 @@ impl Workspace {
                     };
                     let paths = match picked {
                         Some(p) => p,
-                        None if !portal => {
-                            std::process::Command::new("zenity")
-                                .args([
-                                    "--file-selection",
-                                    "--multiple",
-                                    "--separator=\n",
-                                    "--title=Add files to the project",
-                                ])
-                                .output()
-                                .ok()
-                                .filter(|o| o.status.success())
-                                .map(|o| {
-                                    String::from_utf8_lossy(&o.stdout)
-                                        .lines()
-                                        .map(PathBuf::from)
-                                        .collect()
-                                })
-                                .unwrap_or_default()
-                        }
+                        None if !portal => std::process::Command::new("zenity")
+                            .args([
+                                "--file-selection",
+                                "--multiple",
+                                "--separator=\n",
+                                "--title=Add files to the project",
+                            ])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| {
+                                String::from_utf8_lossy(&o.stdout)
+                                    .lines()
+                                    .map(PathBuf::from)
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
                         None => Vec::new(),
                     };
                     let _ = tx.send(paths);
@@ -1851,9 +2046,29 @@ impl Workspace {
         }
     }
 
-    fn pdf_pane(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, c: &Colors) {
+    /// The PDF with its toolbar. Returns a layout to switch to, if any.
+    fn pdf_pane(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        c: &Colors,
+        layout: Layout,
+    ) -> Option<Layout> {
+        let mut want = None;
+        let detached = layout == Layout::PdfWindow;
         egui::Panel::top("pdf-tools").frame(egui::Frame::new().fill(c.panel).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
             ui.horizontal(|ui| {
+                if detached {
+                    let compiling = self.compile_rx.is_some();
+                    let label = if compiling { "⟳ Compiling…" } else { "▶ Recompile" };
+                    let btn = egui::Button::new(RichText::new(label).color(c.on_accent).strong()).fill(c.accent);
+                    if ui.add(btn).on_hover_text("Compile the project").clicked() {
+                        self.recompile_clicked();
+                    }
+                    if ui.button("⇤ Dock").on_hover_text("Put the PDF back beside the editor and close this window").clicked() {
+                        want = Some(Layout::Split);
+                    }
+                }
                 if ui.button("⇥ Show in PDF").on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-click the PDF to jump back to the code.").clicked() {
                     self.forward_sync();
                 }
@@ -1878,6 +2093,16 @@ impl Workspace {
             if self.pdf.has_pdf() {
                 match self.pdf.ui(ui, Color32::WHITE, c.accent) {
                     PdfAction::Jump(file, line) => {
+                        // Jumping to the code needs the editor on screen.
+                        if layout == Layout::PdfOnly {
+                            want = Some(Layout::Split);
+                        }
+                        if detached {
+                            ctx.send_viewport_cmd_to(
+                                egui::ViewportId::ROOT,
+                                egui::ViewportCommand::Focus,
+                            );
+                        }
                         if let Ok(rel) = file.strip_prefix(&self.files) {
                             let rel = rel.to_path_buf();
                             self.open_file(ctx, &rel, Some(line));
@@ -1922,6 +2147,7 @@ impl Workspace {
                 });
             }
         });
+        want
     }
 
     fn forward_sync(&mut self) {
