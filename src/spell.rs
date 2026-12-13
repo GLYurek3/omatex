@@ -314,7 +314,7 @@ const SKIP_ENVS: &[&str] = &[
 /// Commands whose braced arguments are not prose, with how many braced
 /// arguments to skip (`u8::MAX`: all that follow). Optional `[...]`
 /// arguments are always skipped.
-const SKIP_ARGS: &[(&str, u8)] = &[
+pub(crate) const SKIP_ARGS: &[(&str, u8)] = &[
     ("label", 1),
     ("ref", 1),
     ("eqref", 1),
@@ -461,7 +461,7 @@ const SKIP_ARGS: &[(&str, u8)] = &[
     ("hyphenation", 1),
 ];
 
-fn starts_with(line: &[char], i: usize, s: &str) -> bool {
+pub(crate) fn starts_with(line: &[char], i: usize, s: &str) -> bool {
     let mut j = i;
     for c in s.chars() {
         if line.get(j) != Some(&c) {
@@ -472,14 +472,14 @@ fn starts_with(line: &[char], i: usize, s: &str) -> bool {
     true
 }
 
-fn find(line: &[char], from: usize, s: &str) -> Option<usize> {
+pub(crate) fn find(line: &[char], from: usize, s: &str) -> Option<usize> {
     (from..line.len()).find(|&i| starts_with(line, i, s))
 }
 
 /// Skip a `{...}` or `[...]` group starting at `i` (which holds the opener).
 /// Returns the index after the group, or `Err(depth)` if the line ends
 /// inside it.
-fn skip_group(line: &[char], i: usize) -> Result<usize, u32> {
+pub(crate) fn skip_group(line: &[char], i: usize) -> Result<usize, u32> {
     let (open, close) = if line[i] == '[' {
         ('[', ']')
     } else {

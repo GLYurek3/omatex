@@ -27,6 +27,9 @@ pub struct ProjectMeta {
     pub archived: bool,
     #[serde(default)]
     pub trashed: bool,
+    /// Shown at the top of the project list.
+    #[serde(default)]
+    pub pinned: bool,
     #[serde(default = "default_main")]
     pub main_file: String,
     #[serde(default)]
@@ -190,6 +193,7 @@ impl Store {
                 tags: Vec::new(),
                 archived: false,
                 trashed: false,
+                pinned: false,
                 main_file: main_file.to_string(),
                 engine,
             },

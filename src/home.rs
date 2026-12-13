@@ -125,6 +125,8 @@ impl HomeState {
             Sort::Modified => v.sort_by(|a, b| b.meta.modified.cmp(&a.meta.modified)),
             Sort::Name => v.sort_by_key(|a| a.meta.name.to_lowercase()),
         }
+        // Pinned projects come first, each group in the chosen order.
+        v.sort_by_key(|p| !p.meta.pinned);
         v
     }
 }
@@ -173,7 +175,11 @@ fn pick_zip() -> Option<std::path::PathBuf> {
         .output()
         .ok()
         .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches('\n')
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from)
 }
@@ -209,7 +215,11 @@ fn start_import(st: &mut HomeState, sh: &Shared, pick: bool, zips: Vec<std::path
         };
         for z in zips {
             let r = store.import_zip(&z, engine).map_err(|e| {
-                let name = z.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let name = z
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
                 format!("Could not import {name}: {e}")
             });
             let _ = tx.send(ImportMsg::Done(r));
@@ -224,7 +234,8 @@ fn start_import(st: &mut HomeState, sh: &Shared, pick: bool, zips: Vec<std::path
 /// zip was imported).
 fn poll_import(st: &mut HomeState, ui: &egui::Ui, sh: &mut Shared) -> Option<String> {
     let rx = st.import_rx.as_ref()?;
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(100));
     let mut reload = false;
     let mut finished = false;
     while let Ok(m) = rx.try_recv() {
@@ -261,7 +272,25 @@ fn poll_import(st: &mut HomeState, ui: &egui::Ui, sh: &mut Shared) -> Option<Str
     st.import_rx = None;
     // Open a single import straight away; several stay on the home screen.
     let ids = std::mem::take(&mut st.import_ids);
-    if ids.len() == 1 { ids.into_iter().next() } else { None }
+    if ids.len() == 1 {
+        ids.into_iter().next()
+    } else {
+        None
+    }
+}
+
+/// Pin or unpin a project, keeping the list selection on it.
+fn toggle_pin(st: &mut HomeState, sh: &mut Shared, p: &Project) {
+    let v = !p.meta.pinned;
+    if let Err(e) = mutate(sh.store, &p.id, |p| p.meta.pinned = v) {
+        sh.toasts
+            .error(format!("Could not pin \"{}\": {e}", p.meta.name));
+        return;
+    }
+    st.reload(sh.store);
+    if let Some(i) = st.visible().iter().position(|q| q.id == p.id) {
+        st.selected = i;
+    }
 }
 
 fn mutate(store: &Store, id: &str, f: impl FnOnce(&mut Project)) -> Result<(), String> {
@@ -343,6 +372,8 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
     let c = sh.colors.clone();
     let mut open: Option<String> = None;
     let mut changed = false;
+    // A project to pin or unpin, from the row icon, its menu or `p`.
+    let mut pin_req: Option<Project> = None;
 
     // Zip files dropped onto the home screen are imported as projects.
     let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
@@ -355,11 +386,13 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
     });
     let others = ui.input(|i| i.raw.dropped_files.len()) - dropped.len();
     if others > 0 {
-        sh.toasts.info("Only .zip files can be imported here. Open a project to add other files to it");
+        sh.toasts
+            .info("Only .zip files can be imported here. Open a project to add other files to it");
     }
     if !dropped.is_empty() {
         if st.import_rx.is_some() {
-            sh.toasts.info("Wait for the current import to finish, then drop again");
+            sh.toasts
+                .info("Wait for the current import to finish, then drop again");
         } else {
             sh.toasts.info(format!(
                 "Importing {} zip file{}…",
@@ -571,7 +604,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             // Keyboard navigation (only when no text field has focus).
             let typing = ui.ctx().memory(|m| m.focused().is_some());
             if !typing && st.modal.is_none() && !*sh.show_settings {
-                let (down, up, enter, slash, n, imp) = ui.input(|i| {
+                let (down, up, enter, slash, n, imp, pin) = ui.input(|i| {
                     (
                         i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown),
                         i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp),
@@ -579,8 +612,15 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                         i.key_pressed(egui::Key::Slash),
                         i.key_pressed(egui::Key::N),
                         i.key_pressed(egui::Key::I),
+                        i.key_pressed(egui::Key::P),
                     )
                 });
+                if pin
+                    && let Some(p) = list.get(st.selected)
+                    && !p.meta.trashed
+                {
+                    pin_req = Some(p.clone());
+                }
                 if imp {
                     start_import(st, sh, true, Vec::new());
                 }
@@ -704,7 +744,53 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                                 .rect_filled(rr, 0.0, c.raised.gamma_multiply(0.6));
                         }
                         let cs = cols(rr.left(), rr.width());
+                        // A line under the last pinned project.
+                        if p.meta.pinned && list.get(i + 1).is_some_and(|q| !q.meta.pinned) {
+                            ui.painter().hline(
+                                rr.x_range(),
+                                rr.bottom(),
+                                egui::Stroke::new(1.0, c.border),
+                            );
+                        }
+                        let pointer_in_row =
+                            ui.ctx().pointer_hover_pos().is_some_and(|q| rr.contains(q));
                         cell(ui, rr, cs[0], 10.0, &mut |ui| {
+                            // The pin: always shown on pinned projects, and on
+                            // the others when the pointer is on the row.
+                            let pin_w = 22.0;
+                            if p.meta.pinned || (!p.meta.trashed && (pointer_in_row || selected)) {
+                                let color = if p.meta.pinned { c.accent } else { c.faint };
+                                let tip = if p.meta.pinned {
+                                    "Pinned to the top. Click to unpin (p)"
+                                } else {
+                                    "Pin to the top (p)"
+                                };
+                                let (r, pin) =
+                                    ui.allocate_exact_size(egui::vec2(pin_w, 20.0), Sense::click());
+                                let color = if pin.hovered() && !p.meta.trashed {
+                                    c.bright
+                                } else {
+                                    color
+                                };
+                                ui.painter().text(
+                                    r.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "📌",
+                                    egui::FontId::proportional(14.0),
+                                    color,
+                                );
+                                if !p.meta.trashed {
+                                    let pin = pin.on_hover_text(tip);
+                                    if pin.hovered() {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if pin.clicked() {
+                                        pin_req = Some(p.clone());
+                                    }
+                                }
+                            } else {
+                                ui.add_space(pin_w + ui.spacing().item_spacing.x);
+                            }
                             let name = ui
                                 .add(
                                     egui::Label::new(
@@ -835,6 +921,11 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                                     open = Some(p.id.clone());
                                     ui.close();
                                 }
+                                let pin_label = if p.meta.pinned { "Unpin" } else { "Pin to top" };
+                                if ui.button(pin_label).clicked() {
+                                    pin_req = Some(p.clone());
+                                    ui.close();
+                                }
                                 if ui.button("Rename…").clicked() {
                                     st.modal = Some(Modal::Rename {
                                         id: p.id.clone(),
@@ -931,6 +1022,10 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
     if changed {
         st.reload(sh.store);
     }
+    if let Some(p) = pin_req {
+        toggle_pin(st, sh, &p);
+        ui.ctx().request_repaint();
+    }
     // While files are dragged over the window, say what dropping does.
     if ui.input(|i| !i.raw.hovered_files.is_empty()) {
         let r = ui.ctx().content_rect();
@@ -939,7 +1034,12 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             egui::Id::unique("home-drop"),
         ));
         painter.rect_filled(r, 0.0, c.bg.gamma_multiply(0.85));
-        painter.rect_stroke(r.shrink(6.0), 8.0, egui::Stroke::new(2.0, c.accent), egui::StrokeKind::Inside);
+        painter.rect_stroke(
+            r.shrink(6.0),
+            8.0,
+            egui::Stroke::new(2.0, c.accent),
+            egui::StrokeKind::Inside,
+        );
         painter.text(
             r.center(),
             egui::Align2::CENTER_CENTER,
@@ -1281,7 +1381,7 @@ fn modals(st: &mut HomeState, ctx: &egui::Context, sh: &mut Shared, c: &Colors) 
 #[cfg(test)]
 mod import_ui_tests {
     use super::*;
-    use crate::app::{Toasts, ToastKind};
+    use crate::app::{ToastKind, Toasts};
     use crate::config::Settings;
     use crate::theme::{DesktopLook, Palette};
     use std::io::Write;
@@ -1334,8 +1434,35 @@ mod import_ui_tests {
 
         /// One frame; returns the project the home screen asks to open.
         fn frame(&mut self, dropped: Vec<std::path::PathBuf>) -> Option<String> {
+            self.frame_with(dropped, Vec::new())
+        }
+
+        /// A frame with a key press.
+        fn key(&mut self, key: egui::Key) {
+            self.frame_with(
+                Vec::new(),
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                }],
+            );
+            self.frame(Vec::new());
+        }
+
+        fn frame_with(
+            &mut self,
+            dropped: Vec<std::path::PathBuf>,
+            events: Vec<egui::Event>,
+        ) -> Option<String> {
             let input = egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0))),
+                events,
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200.0, 800.0),
+                )),
                 dropped_files: dropped
                     .into_iter()
                     .map(|p| std::sync::Arc::new(TestDrop(p)) as egui::DroppedFileHandle)
@@ -1378,7 +1505,8 @@ mod import_ui_tests {
             let path = self.dir.join(name);
             let mut z = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
             for (n, body) in files {
-                z.start_file(*n, zip::write::SimpleFileOptions::default()).unwrap();
+                z.start_file(*n, zip::write::SimpleFileOptions::default())
+                    .unwrap();
                 z.write_all(body.as_bytes()).unwrap();
             }
             z.finish().unwrap();
@@ -1386,7 +1514,12 @@ mod import_ui_tests {
         }
 
         fn toasts(&self, kind: ToastKind) -> Vec<String> {
-            self.toasts.0.iter().filter(|t| t.kind == kind).map(|t| t.text.clone()).collect()
+            self.toasts
+                .0
+                .iter()
+                .filter(|t| t.kind == kind)
+                .map(|t| t.text.clone())
+                .collect()
         }
     }
 
@@ -1405,6 +1538,57 @@ mod import_ui_tests {
     const DOC: &str = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
 
     #[test]
+    fn pinned_projects_stay_at_the_top() {
+        let mut r = Rig::new();
+        // Three projects, modified in the order A (oldest), B, C (newest).
+        let mut ids = Vec::new();
+        for (k, name) in ["A", "B", "C"].iter().enumerate() {
+            let mut p = r.store.create(name, "builtin-blank").unwrap();
+            p.meta.modified = 1_000 + k as i64;
+            p.save_meta().unwrap();
+            ids.push(p.id);
+        }
+        r.home.reload(&r.store);
+        r.frame(Vec::new());
+        let names = |r: &Rig| -> Vec<String> {
+            r.home
+                .visible()
+                .iter()
+                .map(|p| p.meta.name.clone())
+                .collect()
+        };
+        assert_eq!(names(&r), ["C", "B", "A"]);
+        // Select A and press p.
+        r.key(egui::Key::J);
+        r.key(egui::Key::J);
+        assert_eq!(r.home.selected, 2);
+        r.key(egui::Key::P);
+        assert_eq!(names(&r), ["A", "C", "B"]);
+        // The selection follows the project; pinning is not an edit.
+        assert_eq!(r.home.selected, 0);
+        let a = r.store.get(&ids[0]).unwrap();
+        assert!(a.meta.pinned);
+        assert_eq!(a.meta.modified, 1_000);
+        // Pinned first in every order; several pinned keep that order.
+        r.home.sort = Sort::Name;
+        assert_eq!(names(&r), ["A", "B", "C"]);
+        mutate(&r.store, &ids[2], |p| p.meta.pinned = true).unwrap();
+        r.home.reload(&r.store);
+        assert_eq!(names(&r), ["A", "C", "B"]);
+        r.home.sort = Sort::Modified;
+        assert_eq!(names(&r), ["C", "A", "B"]);
+        // p again unpins.
+        r.home.selected = 1;
+        r.key(egui::Key::P);
+        assert!(!r.store.get(&ids[0]).unwrap().meta.pinned);
+        assert_eq!(names(&r), ["C", "B", "A"]);
+        // Older project.toml files without the field load unpinned.
+        let meta: crate::project::ProjectMeta =
+            toml::from_str("name = \"Old\"\ncreated = 1\nmodified = 1\n").unwrap();
+        assert!(!meta.pinned);
+    }
+
+    #[test]
     fn dropping_one_zip_imports_and_opens_it() {
         let mut r = Rig::new();
         let z = r.zip("Paper.zip", &[("main.tex", DOC)]);
@@ -1413,8 +1597,14 @@ mod import_ui_tests {
         let p = r.store.get(&id).unwrap();
         assert_eq!(p.meta.name, "Paper");
         assert!(p.files_dir().join("main.tex").is_file());
-        assert_eq!(r.toasts(ToastKind::Success), vec!["Imported \"Paper\" (1 file)"]);
-        assert!(r.home.projects.iter().any(|q| q.id == id), "the list was reloaded");
+        assert_eq!(
+            r.toasts(ToastKind::Success),
+            vec!["Imported \"Paper\" (1 file)"]
+        );
+        assert!(
+            r.home.projects.iter().any(|q| q.id == id),
+            "the list was reloaded"
+        );
     }
 
     #[test]
@@ -1433,7 +1623,14 @@ mod import_ui_tests {
         assert_eq!(r.toasts(ToastKind::Success).len(), 2);
         let errors = r.toasts(ToastKind::Error);
         assert_eq!(errors.len(), 1);
-        assert!(errors[0].starts_with("Could not import B.zip"), "{errors:?}");
-        assert!(r.toasts(ToastKind::Info).iter().any(|t| t.contains("Only .zip files")));
+        assert!(
+            errors[0].starts_with("Could not import B.zip"),
+            "{errors:?}"
+        );
+        assert!(
+            r.toasts(ToastKind::Info)
+                .iter()
+                .any(|t| t.contains("Only .zip files"))
+        );
     }
 }

@@ -45,6 +45,7 @@ omatex --list          print all projects
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
 | Layout | The **Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; use the Layout menu or double-click the PDF to get back. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
 | Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
+| Word count | Turn on **Show word count, headers and math in the status line** in Settings. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
 | PDF → code | Double-click in the PDF. |
 | Code → PDF | **Show in PDF**. |
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
@@ -59,12 +60,12 @@ Everything is saved automatically (700 ms after the last edit) and committed whe
 
 The editor uses its own Vim engine. It supports:
 
-- **Modes:** normal, insert, replace, visual, visual-line and command-line, with counts, registers (`"a`–`"z`, `"0`, `"+`, `"_`) and the `.` repeat.
+- **Modes:** normal, insert, replace, visual, visual-line, visual-block (`Ctrl-v`, see [Block selection](#block-selection-ctrl-v)) and command-line, with counts, registers (`"a`–`"z`, `"0`, `"+`, `"_`) and the `.` repeat.
 - **Motions:** `h j k l`, `w W b B e E ge`, `0 ^ $`, `gg G`, `f F t T ; ,`, `%`, `{ }`, `H M L`, `gj gk`, `/ ? n N * #`, and marks (`m`, `'`, `` ` ``).
 - **Operators:** `d c y > < = g~ gu gU`, combined with any motion or text object. `=` re-indents (`==`, `gg=G`, or `=` in visual mode).
 - **Text objects:** `iw aw iW aW`, quotes, brackets (`ib ab iB aB i[ a[`…), and two for LaTeX: `i$ a$` (inline math) and `ie ae` (the enclosing `\begin…\end` environment).
   - Bracket objects also reach forward on the current line, so `ci{` on `\section{Old}` changes the title.
-- **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V gv`.
+- **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V Ctrl-v gv`.
 - **Scrolling:** `Ctrl-d/u/f/b/e/y`, `zz zt zb`.
 - **Spelling:** `]s` and `[s` (next and previous misspelled word), `z=` (suggestions), `zg` (add the word to your dictionary).
 - **Quitting:** `ZZ ZQ`.
@@ -76,20 +77,39 @@ The editor uses its own Vim engine. It supports:
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
-  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `spell`, each with a `no…` form, and `sw=N`.
+  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, and `sw=N`.
 - **Clipboard:**
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
-  - `Ctrl+Shift+V` pastes.
+  - `Ctrl+V` pastes in insert mode and on the command line; in normal mode it starts a block selection. `Ctrl+Shift+V` pastes anywhere.
   - `Ctrl+C` in visual mode copies.
+
+## Block selection (Ctrl-v)
+
+`Ctrl-v` (or `Ctrl-q`) selects a rectangle: the same columns on every line, as in Vim. The status line shows `V-BLOCK`. Move with any motion; `$` stretches the block to the end of each line, and the block keeps its width across short lines. `o` jumps to the opposite corner and `O` to the other end of the same line. `v`, `V` and `Ctrl-v` switch between the visual modes, and `gv` brings the last block back.
+
+| Key | Does |
+|---|---|
+| `I` | Insert before the block. What you type on the first line is added to every line when you press `Esc`. Lines too short to reach the block are skipped. |
+| `A` | Append after the block on every line, padding short lines with spaces. After `$`, appends at each line's end. |
+| `c` / `s` | Replace the block with what you type, on every line that reaches it. |
+| `C` | Change from the block's left edge to the end of each line. |
+| `d` / `x` | Delete the block. `D` deletes from its left edge to each line's end; `X` deletes the whole lines. |
+| `y` | Yank the block. `p` / `P` put it back as a block, padding short lines and adding lines at the end if needed. This also works through the system clipboard. |
+| `r` | Replace every character in the block with the next one you type. |
+| `~` `u` `U` | Toggle, lower or upper case. |
+| `>` `<` | Shift the text from the block's left edge to the right or left. |
+| `p` | On a block: replace it with the register. A piece of a line goes on every line of the block. |
+
+Each block change is a single undo step.
 
 ## Completion and brackets
 
-In insert mode, **Tab** completes what you are typing:
+In insert mode, suggestions pop up by themselves as you type, and **Tab** and **Shift+Tab** move through them:
 
-| You type | Tab offers |
+| You type | The menu offers |
 |---|---|
 | `\sec` | Commands: about 450 common ones plus those defined in your project (`\newcommand`, `\DeclareMathOperator`...). Commands that take an argument get `{}` with the cursor inside. |
-| `\begin{ite` | Environments. The matching `\end{itemize}` is added with the cursor inside (and `\item` for lists) unless an `\end` is already waiting below. |
+| `\begin{` | About 230 environments, each labelled with its kind (list, float, table, math, matrix, theorem, beamer, drawing, code...), plus those defined in your project (`\newenvironment`, `\newtheorem`, `\newtcolorbox`, `\newlist`...). The matching `\end{...}` is added with the cursor inside, unless an `\end` is already waiting below. Lists start with `\item` (`\question`, `\task`, `\choice`... in exam and tasks lists); environments that need an argument, such as `tabular` or `minted`, put the cursor in it. |
 | `\end{` | The environment that is still open comes first. |
 | `\ref{`, `\eqref{`, `\cref{`... | Every `\label` in the project. |
 | `\cite{`, `\citep{`, `\parencite{`... | Keys from the project's `.bib` files, with their titles. After a comma it completes the next key. |
@@ -97,13 +117,18 @@ In insert mode, **Tab** completes what you are typing:
 | `\usepackage{`, `\documentclass{` | Common packages and classes, and `.sty`/`.cls` files in the project. |
 | a word | Longer words from the open file. |
 
-With one match it is inserted at once; with several a menu opens:
-- **Tab** / **↓** / `Ctrl-n` go down, **Shift+Tab** / **↑** / `Ctrl-p` go up.
-- **Enter** accepts. Clicking an item also accepts it.
-- Typing narrows the list.
-- `Ctrl-e` closes the menu. **Esc** closes it and leaves insert mode.
+The menu opens after `\` and a letter, at once inside `\begin{`, `\ref{`, `\cite{` and the other arguments above, and after three letters of a word. Nothing is picked at first, so typing, **Enter** and the arrow keys work as usual until you press Tab.
 
-When there is nothing to complete (at the start of a line, after a space) Tab indents as usual. `Ctrl-n` always completes. A completion is one step for `u`, and `.` repeats it.
+- **Tab** picks the first item and then moves down; **Shift+Tab** moves up. Both wrap around. `Ctrl-n` and `Ctrl-p` do the same.
+- **Enter** accepts the picked item. Clicking an item also accepts it.
+- When there is only one match, **Tab** accepts it straight away.
+- Once an item is picked, **↓** / **↑** and Page Down / Page Up move through the menu too.
+- Typing narrows the list; a space or other punctuation closes it.
+- `Ctrl-e` closes the menu, and it stays closed for that word. **Esc** closes it and leaves insert mode.
+
+When there is nothing to complete (at the start of a line, after a space) Tab indents as usual. A completion is one step for `u`, and `.` repeats it.
+
+If you prefer the menu only on demand, turn off **Show suggestions while typing** in Settings (or `:set noac`); Tab then opens it.
 
 **Brackets close themselves:**
 - **Pairs:** `(`, `[` and `{` insert `)`, `]` and `}` with the cursor between. After a backslash you get the LaTeX pairs: `\(` `\)`, `\[` `\]` and `\{` `\}`.
@@ -149,7 +174,11 @@ The indent width is the editor's (Settings, or `:set sw=4`). `:set noet` indents
 
 ## Home screen keys
 
-`j`/`k` move, `Enter`/`o` open, `/` searches, `n` creates a new project, `i` imports a `.zip`. Right-click a project for every action (rename, tags, copy, save as template, downloads, open folder, archive, trash).
+`j`/`k` move, `Enter`/`o` open, `p` pins or unpins, `/` searches, `n` creates a new project, `i` imports a `.zip`. Right-click a project for every action (pin, rename, tags, copy, save as template, downloads, open folder, archive, trash).
+
+## Pinning projects
+
+Pinned projects stay at the top of the list, above a line, in whichever order you sort by. Pin one with the 📌 beside its name (it shows when you point at the row), **Pin to top** in its right-click menu, or `p`. Click the pin again to unpin. Pinning doesn't change a project's "last modified" date.
 
 ## Importing a zip
 

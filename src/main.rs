@@ -13,6 +13,7 @@ mod spell;
 mod templates;
 mod theme;
 mod util;
+mod wordcount;
 mod workspace;
 
 use eframe::egui;
@@ -79,6 +80,10 @@ fn main() -> eframe::Result<()> {
             .with_app_id("omatex")
             .with_inner_size([1400.0, 880.0])
             .with_min_inner_size([760.0, 480.0]),
+        // Ctrl+C/X/V arrive as keys; the app turns them back into
+        // copy/cut/paste except where the editor wants Ctrl+V (Vim's block
+        // selection). See `OmatexApp::raw_input_hook`.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     eframe::run_native(

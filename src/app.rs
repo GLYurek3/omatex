@@ -334,6 +334,16 @@ impl OmatexApp {
                     .changed();
                 changed |= ui.checkbox(&mut s.wrap, "Wrap long lines").changed();
                 changed |= ui
+                    .checkbox(
+                        &mut s.show_word_count,
+                        "Show word count, headers and math in the status line",
+                    )
+                    .on_hover_text(
+                        "Counts the whole document (the main file and the files it \
+                         includes), like Overleaf's word count.",
+                    )
+                    .changed();
+                changed |= ui
                     .checkbox(&mut s.autopairs, "Close brackets automatically: ( [ {")
                     .changed();
                 let dicts = crate::spell::dictionaries();
@@ -382,6 +392,20 @@ impl OmatexApp {
                         "With nothing to complete, Tab indents as usual. Ctrl+N always completes.",
                     )
                     .changed();
+                ui.indent("complete-while-typing", |ui| {
+                    ui.add_enabled_ui(s.tab_complete, |ui| {
+                        changed |= ui
+                            .checkbox(
+                                &mut s.complete_while_typing,
+                                "Show suggestions while typing",
+                            )
+                            .on_hover_text(
+                                "The menu opens by itself. Tab and Shift+Tab move through it, \
+                                 Enter accepts. Until you press Tab, Enter starts a new line as usual.",
+                            )
+                            .changed();
+                    });
+                });
                 changed |= ui
                     .checkbox(
                         &mut s.format_on_save,
@@ -434,6 +458,10 @@ impl OmatexApp {
 }
 
 impl eframe::App for OmatexApp {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        clipboard_keys(ctx, raw);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_theme(&ctx);
@@ -506,4 +534,55 @@ impl eframe::App for OmatexApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         self.colors.bg.to_normalized_gamma_f32()
     }
+}
+
+/// The clipboard shortcuts egui would normally handle itself (they are
+/// turned off in `main`): Ctrl+C, Ctrl+X and Ctrl+V become copy, cut and
+/// paste, except that the editor, when it has the keyboard, gets Ctrl+V as
+/// a key (Vim's block selection; in insert mode it still pastes).
+pub(crate) fn clipboard_keys(ctx: &egui::Context, raw: &mut egui::RawInput) {
+    let editor = crate::editor::view::editor_had_keyboard(ctx);
+    let mut out = Vec::with_capacity(raw.events.len());
+    for ev in std::mem::take(&mut raw.events) {
+        let egui::Event::Key {
+            key,
+            pressed,
+            modifiers,
+            ..
+        } = &ev
+        else {
+            out.push(ev);
+            continue;
+        };
+        use egui::Key as K;
+        let ctrl = modifiers.command_only();
+        let which = match key {
+            K::Copy => Some(K::C),
+            K::Cut => Some(K::X),
+            K::Paste => Some(K::V),
+            K::C | K::X | K::V if ctrl => Some(*key),
+            _ => None,
+        };
+        let Some(which) = which else {
+            out.push(ev);
+            continue;
+        };
+        if which == K::V && editor && *key == K::V {
+            out.push(ev);
+            continue;
+        }
+        if !*pressed {
+            continue;
+        }
+        match which {
+            K::C => out.push(egui::Event::Copy),
+            K::X => out.push(egui::Event::Cut),
+            _ => {
+                if let Some(t) = crate::editor::view::read_clipboard().filter(|t| !t.is_empty()) {
+                    out.push(egui::Event::Paste(t));
+                }
+            }
+        }
+    }
+    raw.events = out;
 }

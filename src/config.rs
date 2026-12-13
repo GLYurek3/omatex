@@ -149,6 +149,10 @@ pub struct Settings {
     pub autopairs: bool,
     /// Tab completes commands, environments, labels, citations and files.
     pub tab_complete: bool,
+    /// Completions pop up by themselves while typing.
+    pub complete_while_typing: bool,
+    /// Show the document's word count, headers and math in the status line.
+    pub show_word_count: bool,
     /// Editor/PDF arrangement in a project.
     pub layout: Layout,
     /// Underline misspelled words in TeX files.
@@ -173,6 +177,8 @@ impl Default for Settings {
             format_on_save: false,
             autopairs: true,
             tab_complete: true,
+            complete_while_typing: true,
+            show_word_count: false,
             layout: Layout::Split,
             spell_check: true,
             spell_dict: "en_US".to_string(),

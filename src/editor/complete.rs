@@ -255,7 +255,7 @@ fn definitions(code: &str) -> Vec<Def> {
     });
     static ENV: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
-            r"\\(?:(?:re)?newenvironment\*?|(?:New|Renew|Provide|Declare)DocumentEnvironment|newtheorem\*?|declaretheorem|newtcolorbox|newmdenv|lstnewenvironment|DefineVerbatimEnvironment)\s*(?:\[[^\]]*\]\s*)?\{([^}\\]+)\}",
+            r"\\(?:(?:re)?newenvironment\*?|(?:New|Renew|Provide|Declare)DocumentEnvironment|newtheorem\*?|declaretheorem|newtcolorbox|newtcbtheorem|newmdenv|lstnewenvironment|DefineVerbatimEnvironment|NewEnviron|newlist|DeclareFloatingEnvironment|newfloat)\s*(?:\[[^\]]*\]\s*)?\{([^}\\]+)\}",
         )
         .unwrap()
     });
@@ -471,18 +471,92 @@ enspace thinspace negthinspace nobreakspace
 protect expandafter relax makeatletter makeatother ifthenelse{} IfFileExists{} InputIfFileExists{}
 ";
 
-/// Built-in environments, most common first.
-const ENVIRONMENTS: &str = "
-itemize enumerate description figure table tabular equation equation* align align* gather gather* multline multline* split
-center flushleft flushright minipage abstract quote quotation verse verbatim lstlisting minted
-theorem lemma proof definition corollary proposition remark example
-array matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix cases aligned gathered alignat alignat* flalign flalign* subequations eqnarray eqnarray*
-figure* table* tabular* tabularx tabulary longtable subfigure subtable wrapfigure sidewaystable sidewaysfigure
-frame block alertblock exampleblock columns column overprint onlyenv
-tikzpicture scope axis groupplot
-document titlepage thebibliography filecontents comment multicols multicols* landscape
-small footnotesize scriptsize tiny large Large LARGE huge Huge
+/// The environments used most, offered first after `\begin{`.
+const COMMON_ENVS: &str = "
+itemize enumerate figure table tabular equation equation* align align* center description
+theorem lemma proof definition document minipage frame tikzpicture verbatim lstlisting
 ";
+
+/// Built-in environments by kind; the kind is shown next to each.
+const ENVIRONMENTS: &[(&str, &str)] = &[
+    (
+        "document",
+        "document abstract titlepage appendix appendices subappendices thebibliography theindex refsection refsegment letter",
+    ),
+    (
+        "list",
+        "itemize enumerate description compactitem compactenum compactdesc inparaenum inparaitem asparaenum asparaitem list trivlist tasks questions parts subparts choices oneparchoices checkboxes oneparcheckboxes solution",
+    ),
+    (
+        "float",
+        "figure figure* table table* subfigure subtable wrapfigure wraptable sidewaysfigure sidewaystable SCfigure SCtable algorithm algorithm* listing floatrow",
+    ),
+    (
+        "table",
+        "tabular tabular* tabularx tabulary tabu longtable longtabu xltabular supertabular threeparttable tablenotes tabbing NiceTabular tblr longtblr",
+    ),
+    (
+        "math",
+        "equation equation* align align* gather gather* multline multline* flalign flalign* alignat alignat* eqnarray eqnarray* math displaymath subequations dmath dmath* dgroup dgroup* empheq IEEEeqnarray",
+    ),
+    (
+        "in math",
+        "split aligned alignedat gathered multlined cases cases* dcases dcases* rcases numcases subnumcases array subarray CD",
+    ),
+    (
+        "matrix",
+        "matrix pmatrix bmatrix Bmatrix vmatrix Vmatrix smallmatrix psmallmatrix bsmallmatrix vsmallmatrix matrix* pmatrix* bmatrix* Bmatrix* vmatrix* Vmatrix* NiceMatrix pNiceMatrix bNiceMatrix",
+    ),
+    (
+        "theorem",
+        "theorem lemma corollary proposition definition remark example proof claim conjecture exercise problem notation assumption hypothesis axiom fact observation note case question answer solution*",
+    ),
+    (
+        "layout",
+        "center flushleft flushright raggedright raggedleft minipage multicols multicols* landscape adjustbox spacing singlespace onehalfspace doublespace singlespacing small footnotesize scriptsize tiny normalsize large Large LARGE huge Huge",
+    ),
+    (
+        "text",
+        "quote quotation verse otherlanguage otherlanguage* hyphenrules framed shaded leftbar snugshade mdframed tcolorbox tcbraster todo",
+    ),
+    (
+        "code",
+        "verbatim verbatim* Verbatim Verbatim* BVerbatim LVerbatim alltt lstlisting minted comment filecontents filecontents* algorithmic algorithmicx algpseudocode",
+    ),
+    (
+        "beamer",
+        "frame block alertblock exampleblock columns column overprint overlayarea onlyenv actionenv itemize* uncoverenv visibleenv invisibleenv alertenv structureenv",
+    ),
+    (
+        "drawing",
+        "tikzpicture scope pgfpicture axis semilogxaxis semilogyaxis loglogaxis polaraxis groupplot tikzcd circuitikz forest picture pspicture",
+    ),
+];
+
+/// Built-in environments: (name, kind), the most used first.
+static BUILTIN_ENVS: LazyLock<Vec<(&'static str, &'static str)>> = LazyLock::new(|| {
+    let kind_of = |name: &str| {
+        ENVIRONMENTS
+            .iter()
+            .find(|(_, names)| names.split_whitespace().any(|n| n == name))
+            .map_or("", |(k, _)| *k)
+    };
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in COMMON_ENVS.split_whitespace() {
+        if seen.insert(name) {
+            out.push((name, kind_of(name)));
+        }
+    }
+    for (kind, names) in ENVIRONMENTS {
+        for name in names.split_whitespace() {
+            if seen.insert(name) {
+                out.push((name, *kind));
+            }
+        }
+    }
+    out
+});
 
 /// Packages offered after `\usepackage{`.
 const PACKAGES: &str = "
@@ -513,12 +587,19 @@ static BUILTIN_COMMANDS: LazyLock<Vec<(String, bool)>> = LazyLock::new(|| {
         .collect()
 });
 
-/// Environments that are lists: their body starts with `\item`.
-pub fn is_list_env(name: &str) -> bool {
-    matches!(
-        name.trim_end_matches('*'),
-        "itemize" | "enumerate" | "description" | "compactitem" | "compactenum" | "inparaenum"
-    )
+/// What the first line of a new environment starts with: `\item ` in
+/// lists, `\question ` in an exam's questions and so on.
+pub fn first_entry(name: &str) -> &'static str {
+    match name.trim_end_matches('*') {
+        "itemize" | "enumerate" | "description" | "compactitem" | "compactenum" | "compactdesc"
+        | "inparaenum" | "inparaitem" | "asparaenum" | "asparaitem" => "\\item ",
+        "tasks" => "\\task ",
+        "questions" => "\\question ",
+        "parts" => "\\part ",
+        "subparts" => "\\subpart ",
+        "choices" | "oneparchoices" | "checkboxes" | "oneparcheckboxes" => "\\choice ",
+        _ => "",
+    }
 }
 
 /// Environments whose `\begin{...}` needs an argument right away, such as
@@ -540,8 +621,29 @@ pub fn env_takes_arg(name: &str) -> bool {
             | "subfigure"
             | "subtable"
             | "wrapfigure"
+            | "wraptable"
             | "thebibliography"
             | "column"
+            | "xltabular"
+            | "supertabular"
+            | "tabu"
+            | "longtabu"
+            | "NiceTabular"
+            | "tblr"
+            | "longtblr"
+            | "alignedat"
+            | "subarray"
+            | "numcases"
+            | "subnumcases"
+            | "IEEEeqnarray"
+            | "empheq"
+            | "otherlanguage"
+            | "otherlanguage*"
+            | "hyphenrules"
+            | "letter"
+            | "spacing"
+            | "adjustbox"
+            | "minted"
     )
 }
 
@@ -619,8 +721,12 @@ pub fn candidates(ctx: &Context, buf: &Buffer, cursor_line: usize, ix: &ProjectI
     // (text, detail, arg, rank)
     let mut pool: Vec<(String, String, bool, usize)> = Vec::new();
     // The open buffer may be newer than the files on disk.
+    // (Only commands, environments and labels need it: scanning a long
+    // buffer on every keystroke is not free.)
     let mut live = ProjectIndex::default();
-    live.add_tex("", &buf.to_string());
+    if matches!(ctx.kind, Kind::Command | Kind::Env(_) | Kind::Ref) {
+        live.add_tex("", &buf.to_string());
+    }
 
     match ctx.kind {
         Kind::Command => {
@@ -638,8 +744,8 @@ pub fn candidates(ctx: &Context, buf: &Buffer, cursor_line: usize, ix: &ProjectI
             for e in live.envs.iter().chain(&ix.envs) {
                 pool.push((e.clone(), "defined here".into(), false, 1));
             }
-            for (i, e) in ENVIRONMENTS.split_whitespace().enumerate() {
-                pool.push((e.to_string(), String::new(), false, 2 + i));
+            for (i, (e, kind)) in BUILTIN_ENVS.iter().enumerate() {
+                pool.push((e.to_string(), kind.to_string(), false, 2 + i));
             }
         }
         Kind::Ref => {

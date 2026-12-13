@@ -131,7 +131,7 @@ impl EditorView {
                     // Ctrl+C: leaves insert/command mode like in Vim; in visual
                     // mode copy the selection to the system clipboard.
                     match mode {
-                        Mode::Visual | Mode::VisualLine => {
+                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                             keys.extend([Key::Char('"'), Key::Char('+'), Key::Char('y')]);
                         }
                         _ => keys.push(Key::Ctrl('c')),
@@ -149,9 +149,13 @@ impl EditorView {
                         if let Some(ch) = name.chars().next().filter(|_| {
                             name.len() == 1 && name.chars().all(|c| c.is_ascii_alphabetic())
                         }) {
-                            if modifiers.shift && ch.eq_ignore_ascii_case(&'v') {
-                                // Ctrl+Shift+V: paste from the clipboard.
-                                if let Some(t) = read_clipboard() {
+                            let typing =
+                                matches!(mode, Mode::Insert | Mode::Replace | Mode::Command);
+                            if ch.eq_ignore_ascii_case(&'v') && (modifiers.shift || typing) {
+                                // Ctrl+Shift+V, and Ctrl+V while typing: paste
+                                // from the clipboard. Otherwise Ctrl+V is
+                                // Vim's block selection.
+                                if let Some(t) = read_clipboard().filter(|t| !t.is_empty()) {
                                     keys.push(Key::Paste(t));
                                 }
                                 continue;
@@ -365,6 +369,8 @@ impl EditorView {
         }
         out.focused = focused;
         if focused {
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(egui::Id::unique(EDITOR_KEYS), true));
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
                     self.id,
@@ -744,7 +750,11 @@ impl EditorView {
                 && line >= sel.start.line
                 && line <= sel.end.line
             {
-                let (a, b) = if sel.linewise {
+                let (a, b) = if let Some((left, right)) = sel.block {
+                    // Block: the same columns on every line, only where
+                    // the line has text.
+                    (left.max(s), right.saturating_add(1).min(e))
+                } else if sel.linewise {
                     (s, e + usize::from(is_last_seg))
                 } else {
                     let a = if line == sel.start.line {
@@ -759,7 +769,8 @@ impl EditorView {
                     };
                     (a, b)
                 };
-                if a < b || (a == b && a == s && buf.line_len(line) == 0) {
+                let empty_line = a == b && a == s && buf.line_len(line) == 0;
+                if a < b || (empty_line && sel.block.is_none()) {
                     let x0 = text_x0 + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
                     let x_end = text_x0 + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
                     // Past-the-end selects the line break: show one cell.
@@ -966,10 +977,12 @@ impl EditorView {
             return;
         }
         let shown = n.min(ROWS);
-        if menu.selected < self.menu_top {
-            self.menu_top = menu.selected;
-        } else if menu.selected >= self.menu_top + shown {
-            self.menu_top = menu.selected + 1 - shown;
+        match menu.selected {
+            // A fresh menu shows its best matches.
+            None => self.menu_top = 0,
+            Some(s) if s < self.menu_top => self.menu_top = s,
+            Some(s) if s >= self.menu_top + shown => self.menu_top = s + 1 - shown,
+            _ => {}
         }
         self.menu_top = self.menu_top.min(n - shown);
         let items = &menu.items[self.menu_top..self.menu_top + shown];
@@ -994,8 +1007,13 @@ impl EditorView {
             .max()
             .unwrap_or(0);
         let gap = if detail_cols > 0 { 3 } else { 0 };
-        let footer = n > shown;
-        let footer_text = format!("{} of {n}  ·  Tab next  ·  Enter accept", menu.selected + 1);
+        // The footer says how to use the menu, since it opens by itself.
+        let footer = true;
+        let footer_text = match menu.selected {
+            None if n == 1 => "Tab accept".to_string(),
+            None => format!("{n} matches  ·  Tab / Shift+Tab choose"),
+            Some(s) => format!("{} of {n}  ·  Tab next  ·  Enter accept", s + 1),
+        };
         let footer_w = if footer {
             footer_text.chars().count() as f32 * char_w * 0.75 + pad * 2.0
         } else {
@@ -1059,7 +1077,7 @@ impl EditorView {
                 pressed_item = Some(i);
             }
             let released_here = released && inside && self.menu_press_item == Some(i);
-            let selected = i == menu.selected;
+            let selected = Some(i) == menu.selected;
             if selected {
                 painter.rect_filled(r, 3.0, c.accent);
             } else if resp.hovered() {
@@ -1298,6 +1316,15 @@ fn text_area(rect: Rect, scrollbar_w: f32) -> Rect {
 }
 
 /// Read the system clipboard through wl-clipboard (Omarchy runs Wayland).
+const EDITOR_KEYS: &str = "omatex-editor-has-keyboard";
+
+/// Whether the editor had the keyboard in the last frame (and so gets
+/// Ctrl+V as a key). Clears the flag; the editor sets it again each frame.
+pub fn editor_had_keyboard(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(egui::Id::unique(EDITOR_KEYS)))
+        .unwrap_or(false)
+}
+
 pub fn read_clipboard() -> Option<String> {
     let out = std::process::Command::new("wl-paste")
         .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
@@ -1515,7 +1542,7 @@ mod menu_mouse_tests {
         for _ in 0..30 {
             rig.frame(0.016, vec![]);
         }
-        assert_eq!(rig.vim.completion().unwrap().selected, 1);
+        assert_eq!(rig.vim.completion().unwrap().selected, Some(1));
         assert_eq!(rig.view.scroll_y, scroll_before);
         assert_eq!(rig.vim.cursor.line, 3);
     }
@@ -1715,6 +1742,57 @@ mod typing_mouse_tests {
     }
 
     #[test]
+    fn ctrl_v_starts_a_block_selection() {
+        let mut r = Rig::new(TEXT);
+        r.frame(0.05, vec![]);
+        let ctrl = |key: egui::Key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            // As the window reports Ctrl on Linux.
+            modifiers: egui::Modifiers {
+                ctrl: true,
+                command: true,
+                ..Default::default()
+            },
+        };
+        // The editor has the keyboard, so Ctrl+V stays a key; Ctrl+C and
+        // Ctrl+X still become copy and cut.
+        let mut raw = egui::RawInput {
+            events: vec![ctrl(egui::Key::C), ctrl(egui::Key::X), ctrl(egui::Key::V)],
+            ..Default::default()
+        };
+        crate::app::clipboard_keys(&r.ctx, &mut raw);
+        assert!(matches!(raw.events[0], egui::Event::Copy));
+        assert!(matches!(raw.events[1], egui::Event::Cut));
+        assert!(matches!(
+            raw.events[2],
+            egui::Event::Key {
+                key: egui::Key::V,
+                ..
+            }
+        ));
+        // The flag is used up: without an editor frame, Ctrl+C is copy.
+        let mut raw = egui::RawInput {
+            events: vec![ctrl(egui::Key::C)],
+            ..Default::default()
+        };
+        crate::app::clipboard_keys(&r.ctx, &mut raw);
+        assert!(matches!(raw.events[0], egui::Event::Copy));
+        assert!(!editor_had_keyboard(&r.ctx));
+
+        r.frame(0.05, vec![ctrl(egui::Key::V)]);
+        assert_eq!(r.vim.mode(), Mode::VisualBlock);
+        r.typed(0.05, "jll");
+        let sel = r.vim.selection().unwrap();
+        assert_eq!(sel.block, Some((0, 2)));
+        r.typed(0.05, "d");
+        assert_eq!(r.buf.line_string(0), "st line");
+        assert_eq!(r.buf.line_string(1), "ond line");
+    }
+
+    #[test]
     fn space_and_enter_in_insert_mode_do_not_move_the_cursor_to_the_pointer() {
         let mut r = Rig::new(TEXT);
         r.typed(0.1, "A");
@@ -1792,7 +1870,10 @@ mod typing_mouse_tests {
         r.button(0.05, b, false);
         r.frame(0.016, vec![]);
         assert_eq!(r.vim.cursor.line, 3);
-        assert!(matches!(r.vim.mode(), Mode::Visual | Mode::VisualLine));
+        assert!(matches!(
+            r.vim.mode(),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ));
     }
 
     #[test]

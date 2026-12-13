@@ -17,7 +17,9 @@ use super::pairs;
 #[derive(Clone, Debug)]
 pub struct Completion {
     pub items: Vec<Item>,
-    pub selected: usize,
+    /// The highlighted item. A menu that opened by itself while typing has
+    /// none until Tab picks one, so Enter still starts a new line.
+    pub selected: Option<usize>,
     /// Where the completed text starts.
     pub start: Pos,
     kind: CompKind,
@@ -64,6 +66,8 @@ pub enum Mode {
     Replace,
     Visual,
     VisualLine,
+    /// Ctrl-v: a rectangle of columns across lines.
+    VisualBlock,
     Command,
 }
 
@@ -110,6 +114,8 @@ pub struct Opts {
     pub autopairs: bool,
     /// Tab completes commands, environments, labels, citations and files.
     pub complete: bool,
+    /// The completion menu opens by itself while typing.
+    pub autocomplete: bool,
     /// Underline misspelled words (`:set spell`).
     pub spell: bool,
 }
@@ -125,6 +131,7 @@ impl Default for Opts {
             unnamedplus: true,
             autopairs: true,
             complete: true,
+            autocomplete: true,
             spell: true,
         }
     }
@@ -134,6 +141,8 @@ impl Default for Opts {
 struct Register {
     text: String,
     linewise: bool,
+    /// A block (Ctrl-v) yank: one line of `text` per row of the block.
+    blockwise: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -205,6 +214,8 @@ enum Target {
     Obj(TextObj),
     Line,
     Selection,
+    /// `D` / `C` in block mode: from the block's left edge to each line's end.
+    BlockToEol,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -230,6 +241,11 @@ enum Simple {
     ReplaceMode,
     Visual,
     VisualLine,
+    VisualBlock,
+    /// `I` / `A` in block mode: insert before / append after the block.
+    BlockInsert(bool),
+    /// `O` in block mode: the other corner on the same line.
+    SwapCorner,
     Reselect,
     Ex,
     Search(bool),
@@ -272,6 +288,28 @@ enum Parse {
     Done(Cmd),
 }
 
+/// Text typed on the first line of a block insert is copied to these lines
+/// when insert mode ends.
+#[derive(Clone, Debug)]
+struct BlockInsert {
+    line: usize,
+    col: usize,
+    /// The first line and the number of lines before typing.
+    before: String,
+    line_count: usize,
+    /// The other lines and where the text goes on each.
+    targets: Vec<(usize, BlockAt)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum BlockAt {
+    /// At this column; lines too short are padded with spaces when `pad`,
+    /// otherwise left alone.
+    Col(usize, bool),
+    /// At the end of the line.
+    Eol,
+}
+
 #[derive(Clone, Debug, Default)]
 struct InsertSession {
     count: usize,
@@ -308,7 +346,10 @@ pub struct Vim {
     last_visual: Option<(Pos, Pos, Mode)>,
     pending: Vec<Key>,
     registers: HashMap<char, Register>,
-    last_clip: Option<(String, bool)>,
+    last_clip: Option<(String, bool, bool)>,
+    /// The column of the block's other corner (block mode).
+    anchor_col: usize,
+    block_insert: Option<BlockInsert>,
     last_find: Option<(char, char)>,
     search: Option<String>,
     search_fwd: bool,
@@ -327,6 +368,8 @@ pub struct Vim {
     replaying: bool,
     insert: InsertSession,
     completion: Option<Completion>,
+    /// Where a menu was closed with Ctrl-e: it does not pop up there again.
+    comp_dismissed: Option<Pos>,
     /// Labels, citations, files and definitions of the project, for Tab.
     pub index: std::rc::Rc<ProjectIndex>,
     /// The spell checker, once loaded (`None` while loading or turned off).
@@ -830,7 +873,7 @@ fn parse_count(keys: &[Key], i: &mut usize) -> Option<usize> {
     n
 }
 
-fn parse(keys: &[Key], visual: bool) -> Parse {
+fn parse(keys: &[Key], visual: bool, block: bool) -> Parse {
     let mut i = 0;
     let mut reg = None;
     if keys.first() == Some(&Key::Char('"')) {
@@ -913,6 +956,21 @@ fn parse(keys: &[Key], visual: bool) -> Parse {
         };
     }
 
+    // Block-mode specific keys
+    if block {
+        let s = match k {
+            Key::Char('I') => Some(Action::Simple(Simple::BlockInsert(false))),
+            Key::Char('A') => Some(Action::Simple(Simple::BlockInsert(true))),
+            Key::Char('O') => Some(Action::Simple(Simple::SwapCorner)),
+            Key::Char('D') => Some(Action::Operate(Op::Delete, Target::BlockToEol)),
+            Key::Char('C') => Some(Action::Operate(Op::Change, Target::BlockToEol)),
+            _ => None,
+        };
+        if let Some(a) = s {
+            return done(count1, a);
+        }
+    }
+
     // Visual-mode specific keys
     if visual {
         let s = match k {
@@ -951,6 +1009,8 @@ fn parse(keys: &[Key], visual: bool) -> Parse {
             );
         }
         Key::Ctrl('r') => Some(Simple::Redo),
+        // Ctrl-q is Vim's other name for Ctrl-v.
+        Key::Ctrl('v') | Key::Ctrl('q') => Some(Simple::VisualBlock),
         Key::Ctrl('d') => Some(Simple::ScrollHalf(true)),
         Key::Ctrl('u') => Some(Simple::ScrollHalf(false)),
         Key::Ctrl('f') | Key::PageDown => Some(Simple::ScrollPage(true)),
@@ -1074,6 +1134,9 @@ pub struct Selection {
     pub start: Pos,
     pub end: Pos,
     pub linewise: bool,
+    /// Block mode: the first and last column on every line (the last is
+    /// `usize::MAX` after `$`: to each line's end).
+    pub block: Option<(usize, usize)>,
 }
 
 impl Vim {
@@ -1087,6 +1150,8 @@ impl Vim {
             pending: Vec::new(),
             registers: HashMap::new(),
             last_clip: None,
+            anchor_col: 0,
+            block_insert: None,
             last_find: None,
             search: None,
             search_fwd: true,
@@ -1104,6 +1169,7 @@ impl Vim {
             replaying: false,
             insert: InsertSession::default(),
             completion: None,
+            comp_dismissed: None,
             index: Default::default(),
             spell: None,
             spell_file: false,
@@ -1180,6 +1246,15 @@ impl Vim {
 
     pub fn selection(&self) -> Option<Selection> {
         match self.mode {
+            Mode::VisualBlock => {
+                let (top, bot, left, right) = self.block();
+                Some(Selection {
+                    start: Pos::new(top, left),
+                    end: Pos::new(bot, right),
+                    linewise: false,
+                    block: Some((left, right)),
+                })
+            }
             Mode::Visual | Mode::VisualLine => {
                 let (s, e) = if self.anchor <= self.cursor {
                     (self.anchor, self.cursor)
@@ -1190,6 +1265,7 @@ impl Vim {
                     start: s,
                     end: e,
                     linewise: self.mode == Mode::VisualLine,
+                    block: None,
                 })
             }
             Mode::Command if self.cmd_from_visual => self.last_visual.map(|(a, c, m)| {
@@ -1198,10 +1274,38 @@ impl Vim {
                     start: s,
                     end: e,
                     linewise: m == Mode::VisualLine,
+                    block: (m == Mode::VisualBlock).then(|| (a.col.min(c.col), a.col.max(c.col))),
                 }
             }),
             _ => None,
         }
+    }
+
+    /// The cursor's column for the block: where it wants to be, which
+    /// can lie past the end of a short line it passed over.
+    fn cursor_vcol(&self) -> usize {
+        self.want_col.max(self.cursor.col)
+    }
+
+    /// Block mode: top and bottom line, left and right column (inclusive;
+    /// the right is `usize::MAX` after `$`).
+    fn block(&self) -> (usize, usize, usize, usize) {
+        let top = self.anchor.line.min(self.cursor.line);
+        let bot = self.anchor.line.max(self.cursor.line);
+        let (a, c) = (self.anchor_col, self.cursor_vcol());
+        let (left, right) = if a == usize::MAX || c == usize::MAX {
+            let left = if a == usize::MAX {
+                self.cursor.col
+            } else if c == usize::MAX {
+                a.min(self.cursor.col)
+            } else {
+                a
+            };
+            (left, usize::MAX)
+        } else {
+            (a.min(c), a.max(c))
+        };
+        (top, bot, left, right)
     }
 
     /// Reset transient state when switching to another buffer.
@@ -1214,6 +1318,7 @@ impl Vim {
         self.recording = None;
         self.cmd_from_visual = false;
         self.last_visual = None;
+        self.block_insert = None;
         self.marks.clear();
     }
 
@@ -1223,7 +1328,10 @@ impl Vim {
         self.pending.clear();
         self.completion = None;
         self.spell_menu = None;
-        if matches!(self.mode, Mode::Visual | Mode::VisualLine | Mode::Command) {
+        if matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock | Mode::Command
+        ) {
             if self.mode == Mode::Command {
                 self.cmdline.clear();
             }
@@ -1233,6 +1341,7 @@ impl Vim {
         if allow_eol {
             buf_checkpoint_hint(&mut self.insert);
         }
+        self.block_insert = None;
         self.cursor = buf.clamp(p, allow_eol);
         self.want_col = self.cursor.col;
     }
@@ -1242,7 +1351,10 @@ impl Vim {
         if p == self.cursor && self.mode != Mode::Visual {
             return;
         }
-        if self.mode != Mode::Visual && self.mode != Mode::VisualLine {
+        if !matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
             if matches!(self.mode, Mode::Insert | Mode::Replace) {
                 self.finish_insert_plain(buf);
             }
@@ -1265,6 +1377,7 @@ impl Vim {
     }
 
     fn finish_insert_plain(&mut self, buf: &Buffer) {
+        self.block_insert = None;
         self.mode = Mode::Normal;
         self.cursor = buf.clamp(self.cursor, false);
         self.recording = None;
@@ -1289,13 +1402,13 @@ impl Vim {
         match self.mode {
             Mode::Insert | Mode::Replace => self.insert_key(buf, key),
             Mode::Command => self.command_key(buf, key, clip),
-            Mode::Normal | Mode::Visual | Mode::VisualLine => {
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
                 if self.pending.is_empty() && !matches!(key, Key::Char(':')) {
                     self.message = None;
                 }
                 self.pending.push(key);
                 let visual = self.mode != Mode::Normal;
-                match parse(&self.pending, visual) {
+                match parse(&self.pending, visual, self.mode == Mode::VisualBlock) {
                     Parse::Incomplete => {}
                     Parse::Invalid => self.pending.clear(),
                     Parse::Done(cmd) => {
@@ -1334,7 +1447,10 @@ impl Vim {
         keys: Vec<Key>,
         clip: &mut dyn FnMut() -> Option<String>,
     ) {
-        let visual = matches!(self.mode, Mode::Visual | Mode::VisualLine);
+        let visual = matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        );
         if Self::is_change(&cmd, visual) && !self.replaying {
             self.recording = Some(keys.clone());
         }
@@ -1367,7 +1483,10 @@ impl Vim {
             Action::Operate(op, target) => self.operate(buf, op, target, cmd.count, cmd.reg, clip),
             Action::Simple(s) => self.simple(buf, s, cmd, keys, clip),
         }
-        if matches!(self.mode, Mode::Normal | Mode::Visual | Mode::VisualLine) {
+        if matches!(
+            self.mode,
+            Mode::Normal | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
             self.cursor = buf.clamp(self.cursor, false);
         }
         // A change that did not enter insert mode is complete now.
@@ -1395,8 +1514,11 @@ impl Vim {
             Motion::Left => (Pos::new(c.line, c.col.saturating_sub(n)), Kind::Exclusive),
             Motion::Right => {
                 let len = buf.line_len(c.line);
-                let limit = if op.is_some() || matches!(self.mode, Mode::Visual | Mode::VisualLine)
-                {
+                let limit = if op.is_some()
+                    || matches!(
+                        self.mode,
+                        Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                    ) {
                     len
                 } else {
                     len.saturating_sub(1)
@@ -1885,12 +2007,24 @@ impl Vim {
     // ------------------------------------------------------------ registers
 
     fn set_register(&mut self, reg: Option<char>, text: String, linewise: bool, yank: bool) {
+        self.set_register_kind(reg, text, linewise, false, yank);
+    }
+
+    fn set_register_kind(
+        &mut self,
+        reg: Option<char>,
+        text: String,
+        linewise: bool,
+        blockwise: bool,
+        yank: bool,
+    ) {
         if reg == Some('_') {
             return;
         }
         let r = Register {
             text: text.clone(),
             linewise,
+            blockwise,
         };
         match reg {
             Some(c @ 'a'..='z') => {
@@ -1898,12 +2032,21 @@ impl Vim {
             }
             Some(c @ 'A'..='Z') => {
                 let e = self.registers.entry(c.to_ascii_lowercase()).or_default();
-                e.text.push_str(&text);
-                e.linewise |= linewise;
+                if e.text.is_empty() {
+                    *e = r.clone();
+                } else {
+                    // A block appended to a block adds rows.
+                    if e.blockwise && blockwise {
+                        e.text.push('\n');
+                    }
+                    e.text.push_str(&text);
+                    e.linewise |= linewise;
+                    e.blockwise = e.blockwise && blockwise;
+                }
             }
             Some('+') | Some('*') => {
                 self.effects.push(Effect::Clipboard(text.clone()));
-                self.last_clip = Some((text.clone(), linewise));
+                self.last_clip = Some((text.clone(), linewise, blockwise));
             }
             _ => {}
         }
@@ -1913,7 +2056,7 @@ impl Vim {
         }
         if reg.is_none() && self.opts.unnamedplus {
             self.effects.push(Effect::Clipboard(text.clone()));
-            self.last_clip = Some((text, linewise));
+            self.last_clip = Some((text, linewise, blockwise));
         }
     }
 
@@ -1925,11 +2068,15 @@ impl Vim {
         let from_clip =
             |this: &mut Self, clip: &mut dyn FnMut() -> Option<String>| -> Option<Register> {
                 let text = clip()?;
-                let linewise = match &this.last_clip {
-                    Some((t, lw)) if *t == text => *lw,
-                    _ => text.ends_with('\n'),
+                let (linewise, blockwise) = match &this.last_clip {
+                    Some((t, lw, bw)) if *t == text => (*lw, *bw),
+                    _ => (text.ends_with('\n'), false),
                 };
-                Some(Register { text, linewise })
+                Some(Register {
+                    text,
+                    linewise,
+                    blockwise,
+                })
             };
         match reg {
             Some('+') | Some('*') => {
@@ -2031,11 +2178,21 @@ impl Vim {
     ) {
         let _ = clip;
         let n = count.unwrap_or(1);
+        if self.mode == Mode::VisualBlock && op != Op::Reindent {
+            match target {
+                Target::Selection => return self.operate_block(buf, op, false, n, reg),
+                Target::BlockToEol => return self.operate_block(buf, op, true, n, reg),
+                _ => {}
+            }
+        }
         let start = self.cursor;
         // Compute range [s, e) and whether linewise.
         let (s, e, linewise) = match target {
             Target::Line => {
-                if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let sel = self.selection().unwrap();
                     (Pos::new(sel.start.line, 0), Pos::new(sel.end.line, 0), true)
                 } else {
@@ -2043,6 +2200,12 @@ impl Vim {
                     (Pos::new(start.line, 0), Pos::new(last, 0), true)
                 }
             }
+            Target::Selection | Target::BlockToEol if self.mode == Mode::VisualBlock => {
+                // `=` on a block: its lines.
+                let sel = self.selection().unwrap();
+                (Pos::new(sel.start.line, 0), Pos::new(sel.end.line, 0), true)
+            }
+            Target::BlockToEol => return,
             Target::Selection => {
                 let sel = self.selection().unwrap();
                 if sel.linewise {
@@ -2117,7 +2280,10 @@ impl Vim {
             }
         };
 
-        if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+        if matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
             self.last_visual = Some((self.anchor, self.cursor, self.mode));
             self.mode = Mode::Normal;
         }
@@ -2217,6 +2383,224 @@ impl Vim {
         }
     }
 
+    /// Each line's part of the block: `(line, from, to)` with `to` exclusive
+    /// and both within the line (empty for lines too short to reach it).
+    fn block_spans(&self, buf: &Buffer, to_eol: bool) -> Vec<(usize, usize, usize)> {
+        let (top, bot, left, right) = self.block();
+        (top..=bot.min(buf.last_line()))
+            .map(|l| {
+                let len = buf.line_len(l);
+                let a = left.min(len);
+                let b = if to_eol || right == usize::MAX {
+                    len
+                } else {
+                    (right + 1).min(len)
+                };
+                (l, a, b.max(a))
+            })
+            .collect()
+    }
+
+    /// An operator on the block (Ctrl-v). `to_eol`: `D`/`C`, which run to
+    /// the end of each line.
+    fn operate_block(
+        &mut self,
+        buf: &mut Buffer,
+        op: Op,
+        to_eol: bool,
+        n: usize,
+        reg: Option<char>,
+    ) {
+        let spans = self.block_spans(buf, to_eol);
+        let (top, _, left, _) = self.block();
+        let text_of = |buf: &Buffer| -> String {
+            spans
+                .iter()
+                .map(|&(l, a, b)| buf.line(l)[a..b].iter().collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        // Undo comes back to the block's top-left corner, as in Vim.
+        let corner = buf.clamp(Pos::new(top, left), false);
+        self.last_visual = Some((self.anchor, self.cursor, self.mode));
+        self.mode = Mode::Normal;
+        match op {
+            Op::Yank => {
+                let text = text_of(buf);
+                self.set_register_kind(reg, text, false, true, true);
+            }
+            Op::Delete | Op::Change => {
+                buf.checkpoint(corner);
+                let text = text_of(buf);
+                self.set_register_kind(reg, text, false, true, false);
+                // Lines that reach the block get the typed text after `c`.
+                let reached: Vec<usize> = spans
+                    .iter()
+                    .filter(|&&(l, _, _)| buf.line_len(l) > left)
+                    .map(|&(l, _, _)| l)
+                    .collect();
+                for &(l, a, b) in &spans {
+                    if a < b {
+                        buf.delete(Pos::new(l, a), Pos::new(l, b));
+                    }
+                }
+                if op == Op::Change {
+                    let targets = reached
+                        .into_iter()
+                        .filter(|&l| l != top)
+                        .map(|l| (l, BlockAt::Col(left, false)))
+                        .collect();
+                    let col = left.min(buf.line_len(top));
+                    self.begin_block_insert(buf, top, col, targets);
+                    return;
+                }
+            }
+            Op::Lower | Op::Upper | Op::Toggle => {
+                buf.checkpoint(corner);
+                for &(l, a, b) in &spans {
+                    for col in a..b {
+                        let p = Pos::new(l, col);
+                        if let Some(ch) = buf.char_at(p) {
+                            let m = match op {
+                                Op::Lower => ch.to_lowercase().next().unwrap_or(ch),
+                                Op::Upper => ch.to_uppercase().next().unwrap_or(ch),
+                                _ => toggle_case(ch),
+                            };
+                            if m != ch {
+                                buf.replace_char(p, m);
+                            }
+                        }
+                    }
+                }
+            }
+            Op::Indent | Op::Dedent => {
+                // Like Vim: shift the text from the block's left edge.
+                buf.checkpoint(corner);
+                let sw = self.opts.shiftwidth.max(1);
+                for &(l, _, _) in &spans {
+                    let len = buf.line_len(l);
+                    if len <= left {
+                        continue;
+                    }
+                    if op == Op::Indent {
+                        let pad = if self.opts.expandtab {
+                            " ".repeat(sw * n)
+                        } else {
+                            "\t".repeat(n)
+                        };
+                        buf.insert(Pos::new(l, left), &pad);
+                    } else {
+                        let chars = buf.line(l);
+                        let (mut width, mut k) = (0, left);
+                        while k < len && width < sw * n {
+                            match chars[k] {
+                                ' ' => width += 1,
+                                '\t' => width += sw,
+                                _ => break,
+                            }
+                            k += 1;
+                        }
+                        if k > left {
+                            buf.delete(Pos::new(l, left), Pos::new(l, k));
+                        }
+                    }
+                }
+            }
+            Op::Reindent => {}
+        }
+        self.cursor = buf.clamp(corner, false);
+        self.want_col = self.cursor.col;
+    }
+
+    /// Start insert mode at `(line, col)`; on Esc the text typed there is
+    /// copied to `targets`.
+    fn begin_block_insert(
+        &mut self,
+        buf: &Buffer,
+        line: usize,
+        col: usize,
+        targets: Vec<(usize, BlockAt)>,
+    ) {
+        self.cursor = Pos::new(line, col);
+        self.start_insert(1, None);
+        self.block_insert = Some(BlockInsert {
+            line,
+            col,
+            before: buf.line_string(line),
+            line_count: buf.line_count(),
+            targets,
+        });
+    }
+
+    /// Insert mode ended: copy what was typed on the block's first line to
+    /// the other lines (same undo step).
+    fn finish_block_insert(&mut self, buf: &mut Buffer) {
+        let Some(bi) = self.block_insert.take() else {
+            return;
+        };
+        if buf.line_count() != bi.line_count || bi.line > buf.last_line() {
+            return;
+        }
+        let now = buf.line(bi.line);
+        let before: Vec<char> = bi.before.chars().collect();
+        if now.len() <= before.len() || bi.col > before.len() {
+            return;
+        }
+        let added = now.len() - before.len();
+        // Only plain typing at the insert point is copied.
+        if now[..bi.col] != before[..bi.col] || now[bi.col + added..] != before[bi.col..] {
+            return;
+        }
+        let text: String = now[bi.col..bi.col + added].iter().collect();
+        for (l, at) in bi.targets {
+            let len = buf.line_len(l);
+            let col = match at {
+                BlockAt::Eol => len,
+                BlockAt::Col(c, pad) => {
+                    if len < c {
+                        if !pad {
+                            continue;
+                        }
+                        buf.insert(Pos::new(l, len), &" ".repeat(c - len));
+                    }
+                    c
+                }
+            };
+            buf.insert(Pos::new(l, col), &text);
+        }
+        self.cursor = Pos::new(bi.line, bi.col);
+    }
+
+    /// Put a block register: one row per line from `(line, col)` down,
+    /// padding short lines and adding lines at the end as needed.
+    fn put_block(&mut self, buf: &mut Buffer, text: &str, line: usize, col: usize, n: usize) {
+        let rows: Vec<Vec<char>> = text.split('\n').map(|r| r.chars().collect()).collect();
+        let width = rows.iter().map(|r| r.len()).max().unwrap_or(0);
+        for (i, row) in rows.iter().enumerate() {
+            let l = line + i;
+            while l > buf.last_line() {
+                let end = buf.line_count();
+                buf.insert_lines(end, &[String::new()]);
+            }
+            let len = buf.line_len(l);
+            if len < col {
+                buf.insert(Pos::new(l, len), &" ".repeat(col - len));
+            }
+            let has_after = buf.line_len(l) > col;
+            let mut piece = String::new();
+            for k in 0..n {
+                piece.extend(row.iter());
+                // Keep later text (and later copies) lined up.
+                if has_after || k + 1 < n {
+                    piece.push_str(&" ".repeat(width - row.len()));
+                }
+            }
+            buf.insert(Pos::new(l, col), &piece);
+        }
+        self.cursor = Pos::new(line, col);
+        self.want_col = col;
+    }
+
     fn shift_line(&self, buf: &mut Buffer, l: usize, indent: bool) {
         let line = buf.line_string(l);
         if line.trim().is_empty() {
@@ -2267,14 +2651,37 @@ impl Vim {
         let c = self.cursor;
         match s {
             Simple::Escape => {
-                if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     self.last_visual = Some((self.anchor, self.cursor, self.mode));
                     self.mode = Mode::Normal;
                 }
             }
             Simple::Replace(t) => {
                 let len = buf.line_len(c.line);
-                if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                if self.mode == Mode::VisualBlock {
+                    let spans = self.block_spans(buf, false);
+                    let (top, _, left, _) = self.block();
+                    if t != '\n' {
+                        buf.checkpoint(buf.clamp(Pos::new(top, left), false));
+                        for (l, a, b) in spans {
+                            for col in a..b {
+                                buf.replace_char(Pos::new(l, col), t);
+                            }
+                        }
+                    }
+                    self.last_visual = Some((self.anchor, self.cursor, self.mode));
+                    self.mode = Mode::Normal;
+                    self.cursor = buf.clamp(Pos::new(top, left), false);
+                    self.want_col = self.cursor.col;
+                    return;
+                }
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let sel = self.selection().unwrap();
                     buf.checkpoint(c);
                     for l in sel.start.line..=sel.end.line {
@@ -2336,7 +2743,10 @@ impl Vim {
                 self.cursor = Pos::new(c.line, end.min(len - 1));
             }
             Simple::Join(spaces) => {
-                let (first, mut times) = if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                let (first, mut times) = if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let sel = self.selection().unwrap();
                     self.last_visual = Some((self.anchor, self.cursor, self.mode));
                     self.mode = Mode::Normal;
@@ -2377,7 +2787,51 @@ impl Vim {
                 self.cursor = Pos::new(first, join_col);
             }
             Simple::Put(after) => {
-                if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                if self.mode == Mode::VisualBlock {
+                    let Some(r) = self.get_register(cmd.reg, clip) else {
+                        return;
+                    };
+                    let spans = self.block_spans(buf, false);
+                    let (top, bot, left, _) = self.block();
+                    let removed: Vec<String> = spans
+                        .iter()
+                        .map(|&(l, a, b)| buf.line(l)[a..b].iter().collect())
+                        .collect();
+                    self.last_visual = Some((self.anchor, self.cursor, self.mode));
+                    self.mode = Mode::Normal;
+                    buf.checkpoint(buf.clamp(Pos::new(top, left), false));
+                    for &(l, a, b) in &spans {
+                        if a < b {
+                            buf.delete(Pos::new(l, a), Pos::new(l, b));
+                        }
+                    }
+                    if r.blockwise {
+                        self.put_block(buf, &r.text, top, left, 1);
+                    } else if r.linewise {
+                        let lines = reg_lines(&r);
+                        buf.insert_lines(bot + 1, &lines);
+                        self.cursor = Pos::new(bot + 1, buf.first_non_blank(bot + 1));
+                    } else if !r.text.contains('\n') {
+                        // A piece of a line goes on every line of the block.
+                        for &(l, _, _) in &spans {
+                            if buf.line_len(l) >= left {
+                                buf.insert(Pos::new(l, left), &r.text);
+                            }
+                        }
+                        self.cursor = Pos::new(top, left);
+                    } else {
+                        let at = Pos::new(top, left.min(buf.line_len(top)));
+                        buf.insert(at, &r.text);
+                        self.cursor = at;
+                    }
+                    self.set_register_kind(None, removed.join("\n"), false, true, false);
+                    self.want_col = self.cursor.col;
+                    return;
+                }
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     let Some(r) = self.get_register(cmd.reg, clip) else {
                         return;
                     };
@@ -2426,7 +2880,14 @@ impl Vim {
                     return;
                 };
                 buf.checkpoint(c);
-                if r.linewise {
+                if r.blockwise {
+                    let col = if after && buf.line_len(c.line) > 0 {
+                        c.col + 1
+                    } else {
+                        c.col
+                    };
+                    self.put_block(buf, &r.text, c.line, col, n);
+                } else if r.linewise {
                     let one = reg_lines(&r);
                     let mut lines = Vec::new();
                     for _ in 0..n {
@@ -2513,7 +2974,10 @@ impl Vim {
                 }
             }
             Simple::Insert(kind) => {
-                if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     return;
                 }
                 buf.checkpoint(c);
@@ -2539,11 +3003,11 @@ impl Vim {
                 self.start_insert(n, None);
                 self.mode = Mode::Replace;
             }
-            Simple::Visual | Simple::VisualLine => {
-                let target = if s == Simple::Visual {
-                    Mode::Visual
-                } else {
-                    Mode::VisualLine
+            Simple::Visual | Simple::VisualLine | Simple::VisualBlock => {
+                let target = match s {
+                    Simple::Visual => Mode::Visual,
+                    Simple::VisualLine => Mode::VisualLine,
+                    _ => Mode::VisualBlock,
                 };
                 if self.mode == target {
                     self.last_visual = Some((self.anchor, self.cursor, self.mode));
@@ -2552,18 +3016,73 @@ impl Vim {
                     if self.mode == Mode::Normal {
                         self.anchor = self.cursor;
                     }
+                    if target == Mode::VisualBlock {
+                        self.anchor_col = self.anchor.col;
+                        if self.want_col != usize::MAX {
+                            self.want_col = self.cursor.col;
+                        }
+                    }
                     self.mode = target;
                 }
+            }
+            Simple::BlockInsert(append) => {
+                if self.mode != Mode::VisualBlock {
+                    return;
+                }
+                let (top, bot, left, right) = self.block();
+                self.last_visual = Some((self.anchor, self.cursor, self.mode));
+                self.mode = Mode::Normal;
+                buf.checkpoint(buf.clamp(Pos::new(top, left), false));
+                let at = if !append {
+                    BlockAt::Col(left, false)
+                } else if right == usize::MAX {
+                    BlockAt::Eol
+                } else {
+                    BlockAt::Col(right + 1, true)
+                };
+                let len = buf.line_len(top);
+                let col = match at {
+                    BlockAt::Eol => len,
+                    BlockAt::Col(col, pad) => {
+                        if pad && len < col {
+                            buf.insert(Pos::new(top, len), &" ".repeat(col - len));
+                        }
+                        col.min(buf.line_len(top))
+                    }
+                };
+                let targets = (top + 1..=bot.min(buf.last_line()))
+                    .map(|l| (l, at))
+                    .collect();
+                self.begin_block_insert(buf, top, col, targets);
+            }
+            Simple::SwapCorner => {
+                // The other end of the block on the same line.
+                let cur = self.cursor_vcol();
+                let other = self.anchor_col;
+                self.anchor_col = cur;
+                self.want_col = other;
+                self.cursor = buf.clamp(Pos::new(self.cursor.line, other), false);
+                self.anchor = buf.clamp(Pos::new(self.anchor.line, cur), false);
             }
             Simple::Reselect => {
                 if let Some((a, cur, m)) = self.last_visual {
                     self.anchor = buf.clamp(a, false);
                     self.cursor = buf.clamp(cur, false);
                     self.mode = m;
+                    self.anchor_col = self.anchor.col;
+                    self.want_col = self.cursor.col;
                 }
             }
             Simple::SwapEnds => {
-                std::mem::swap(&mut self.anchor, &mut self.cursor);
+                if self.mode == Mode::VisualBlock {
+                    let cur = self.cursor_vcol();
+                    std::mem::swap(&mut self.anchor, &mut self.cursor);
+                    self.want_col = self.anchor_col;
+                    self.anchor_col = cur;
+                } else {
+                    std::mem::swap(&mut self.anchor, &mut self.cursor);
+                    self.want_col = self.cursor.col;
+                }
             }
             Simple::VisualObj(obj) => {
                 if let Some((s, e)) = self.text_object(buf, obj, n)
@@ -2578,7 +3097,10 @@ impl Vim {
                 }
             }
             Simple::Ex => {
-                self.cmd_from_visual = matches!(self.mode, Mode::Visual | Mode::VisualLine);
+                self.cmd_from_visual = matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                );
                 if self.cmd_from_visual {
                     self.last_visual = Some((self.anchor, self.cursor, self.mode));
                     self.cmdline = "'<,'>".to_string();
@@ -2598,7 +3120,10 @@ impl Vim {
             }
             Simple::Search(fwd) => {
                 self.cmd_from_visual = false;
-                if matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+                if matches!(
+                    self.mode,
+                    Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+                ) {
                     self.last_visual = Some((self.anchor, self.cursor, self.mode));
                 }
                 self.cmdline.clear();
@@ -2674,38 +3199,56 @@ impl Vim {
     fn insert_key(&mut self, buf: &mut Buffer, key: Key) {
         // Keys that drive an open completion menu.
         let mut refresh = false;
-        if let Some(menu) = &mut self.completion {
+        if let Some(menu) = &self.completion {
             let n = menu.items.len().max(1);
-            match key {
-                Key::Tab | Key::Down | Key::Ctrl('n') => {
-                    menu.selected = (menu.selected + 1) % n;
+            let sel = menu.selected;
+            let start = menu.start;
+            // Arrows, Page keys and Enter only drive the menu once an item
+            // is picked; before that they move and break lines as usual.
+            let chosen = sel.is_some();
+            let pick = |i: usize| Some(i);
+            let next = match key {
+                // With a single match Tab takes it at once.
+                Key::Tab if sel.is_none() && menu.items.len() == 1 => {
+                    self.accept_completion(buf);
                     return;
                 }
-                Key::BackTab | Key::Up | Key::Ctrl('p') => {
-                    menu.selected = (menu.selected + n - 1) % n;
+                Key::Tab | Key::Ctrl('n') => pick(sel.map_or(0, |s| (s + 1) % n)),
+                Key::Down if chosen => pick(sel.map_or(0, |s| (s + 1) % n)),
+                Key::BackTab | Key::Ctrl('p') => pick(sel.map_or(n - 1, |s| (s + n - 1) % n)),
+                Key::Up if chosen => pick(sel.map_or(n - 1, |s| (s + n - 1) % n)),
+                Key::PageDown if chosen => pick(sel.map_or(0, |s| (s + 8).min(n - 1))),
+                Key::PageUp if chosen => pick(sel.map_or(0, |s| s.saturating_sub(8))),
+                Key::Enter if chosen => {
+                    self.accept_completion(buf);
                     return;
                 }
-                Key::PageDown => {
-                    menu.selected = (menu.selected + 8).min(n - 1);
-                    return;
-                }
-                Key::PageUp => {
-                    menu.selected = menu.selected.saturating_sub(8);
-                    return;
-                }
-                Key::Enter | Key::Ctrl('y') => {
+                Key::Ctrl('y') => {
                     self.accept_completion(buf);
                     return;
                 }
                 Key::Ctrl('e') => {
                     self.completion = None;
+                    self.comp_dismissed = Some(start);
                     return;
                 }
                 // Typing narrows the list.
-                Key::Char(_) | Key::Backspace | Key::Ctrl('h') => refresh = true,
-                // Anything else (Esc, arrows, Ctrl-w...) closes the menu and
-                // then does what it normally does.
-                _ => self.completion = None,
+                Key::Char(_) | Key::Backspace | Key::Ctrl('h') => {
+                    refresh = true;
+                    None
+                }
+                // Anything else (Esc, Enter with nothing picked, arrows,
+                // Ctrl-w...) closes the menu and then does its usual job.
+                _ => {
+                    self.completion = None;
+                    None
+                }
+            };
+            if let Some(i) = next {
+                if let Some(m) = &mut self.completion {
+                    m.selected = Some(i);
+                }
+                return;
             }
         }
         // Tab (and Ctrl-n / Ctrl-p, as in Vim) starts completing. Repeats
@@ -2743,8 +3286,12 @@ impl Vim {
                     }
                 }
                 self.mode = Mode::Normal;
+                self.comp_dismissed = None;
                 self.marks.insert('^', self.cursor);
                 self.cursor = Pos::new(self.cursor.line, self.cursor.col.saturating_sub(1));
+                // A block insert copies the text to the other lines and
+                // leaves the cursor at its start.
+                self.finish_block_insert(buf);
                 self.cursor = buf.clamp(self.cursor, false);
                 self.want_col = self.cursor.col;
                 if let Some(rec) = self.recording.take() {
@@ -2787,10 +3334,14 @@ impl Vim {
                 self.recording = None;
             }
             other => {
+                let typed = matches!(other, Key::Char(_) | Key::Backspace | Key::Ctrl('h'));
                 self.insert.keys.push(other.clone());
                 self.insert_edit(buf, other);
                 if refresh {
                     self.refresh_completion(buf);
+                }
+                if typed && self.completion.is_none() {
+                    self.auto_complete(buf);
                 }
             }
         }
@@ -3042,7 +3593,7 @@ impl Vim {
         if let Some(m) = &mut self.completion
             && i < m.items.len()
         {
-            m.selected = i;
+            m.selected = Some(i);
         }
     }
 
@@ -3051,7 +3602,8 @@ impl Vim {
     pub fn completion_step(&mut self, delta: i64) {
         if let Some(m) = &mut self.completion {
             let last = m.items.len().saturating_sub(1) as i64;
-            m.selected = (m.selected as i64 + delta).clamp(0, last) as usize;
+            let cur = m.selected.map_or(-1, |s| s as i64);
+            m.selected = Some((cur + delta).clamp(0, last) as usize);
         }
     }
 
@@ -3088,7 +3640,8 @@ impl Vim {
         let single = items.len() == 1;
         self.completion = Some(Completion {
             items,
-            selected: 0,
+            // Tab picks the first item; a menu that opens by itself waits.
+            selected: explicit.then_some(0),
             start: Pos::new(c.line, ctx.start),
             kind: ctx.kind,
         });
@@ -3096,6 +3649,47 @@ impl Vim {
             self.accept_completion(buf);
         }
         true
+    }
+
+    /// Open the menu by itself after a typed character, when there is
+    /// something worth offering: an argument of `\begin`, `\ref`, `\cite`...,
+    /// a command after `\` and a letter, or a word of three letters.
+    fn auto_complete(&mut self, buf: &Buffer) {
+        if self.mode != Mode::Insert
+            || self.replaying
+            || !self.opts.complete
+            || !self.opts.autocomplete
+        {
+            return;
+        }
+        let c = buf.clamp(self.cursor, true);
+        let Some(ctx) = complete::context(buf.line(c.line), c.col) else {
+            return;
+        };
+        let start = Pos::new(c.line, ctx.start);
+        if self.comp_dismissed == Some(start) {
+            return;
+        }
+        let typed = ctx.prefix.chars().count();
+        let enough = match ctx.kind {
+            CompKind::Command => typed >= 2,
+            CompKind::Word => typed >= 3,
+            _ => true,
+        };
+        if !enough {
+            return;
+        }
+        let items = complete::candidates(&ctx, buf, c.line, &self.index);
+        // Nothing to offer beyond what is already typed.
+        if items.iter().all(|i| i.text == ctx.prefix) {
+            return;
+        }
+        self.completion = Some(Completion {
+            items,
+            selected: None,
+            start,
+            kind: ctx.kind,
+        });
     }
 
     /// Recompute the menu after typing; close it when the text no longer
@@ -3112,11 +3706,14 @@ impl Vim {
             return;
         }
         let items = complete::candidates(&ctx, buf, c.line, &self.index);
-        if items.is_empty() {
+        if items.iter().all(|i| i.text == ctx.prefix) {
             return;
         }
-        let current = &menu.items[menu.selected.min(menu.items.len() - 1)].text;
-        let selected = items.iter().position(|i| &i.text == current).unwrap_or(0);
+        // Keep the picked item when it still matches.
+        let selected = menu
+            .selected
+            .and_then(|s| menu.items.get(s))
+            .and_then(|cur| items.iter().position(|i| i.text == cur.text));
         self.completion = Some(Completion {
             items,
             selected,
@@ -3133,7 +3730,11 @@ impl Vim {
         if c.line != menu.start.line || c.col < menu.start.col {
             return;
         }
-        let Some(item) = menu.items.get(menu.selected) else {
+        let Some(item) = menu
+            .selected
+            .and_then(|s| menu.items.get(s))
+            .or(menu.items.first())
+        else {
             return;
         };
         let line = buf.line(c.line).to_vec();
@@ -3174,11 +3775,7 @@ impl Vim {
                         before.push('{');
                         after = format!("}}\n{indent}{unit}{end_line}");
                     } else {
-                        let body = if complete::is_list_env(&name) {
-                            "\\item "
-                        } else {
-                            ""
-                        };
+                        let body = complete::first_entry(&name);
                         before.push_str(&format!("\n{indent}{unit}{body}"));
                         after = end_line;
                     }
@@ -3642,6 +4239,8 @@ impl Vim {
                         | "ap"
                         | "autopairs"
                         | "spell"
+                        | "ac"
+                        | "autocomplete"
                 ) =>
             {
                 (n, false)
@@ -3655,6 +4254,12 @@ impl Vim {
             "et" | "expandtab" => self.opts.expandtab = on,
             "hls" | "hlsearch" => self.hlsearch = on,
             "ap" | "autopairs" => self.opts.autopairs = on,
+            "ac" | "autocomplete" => {
+                self.opts.autocomplete = on;
+                if !on {
+                    self.completion = None;
+                }
+            }
             "spell" => {
                 self.opts.spell = on;
                 self.spell_menu = None;
@@ -4117,6 +4722,152 @@ mod tests {
         let mut t = T::new("abc def");
         t.keys("wviwcxyz<Esc>");
         assert_eq!(t.text(), "abc xyz");
+    }
+
+    #[test]
+    fn block_select_delete_and_put() {
+        let mut t = T::new("abcd\nefgh\nijkl");
+        t.keys("l<C-v>jl");
+        assert_eq!(t.v.mode(), Mode::VisualBlock);
+        let sel = t.v.selection().unwrap();
+        assert_eq!(sel.block, Some((1, 2)));
+        assert_eq!((sel.start, sel.end), (Pos::new(0, 1), Pos::new(1, 2)));
+        t.keys("d");
+        assert_eq!(t.text(), "ad\neh\nijkl");
+        assert_eq!(t.cur(), (0, 1));
+        t.keys("u");
+        assert_eq!(t.cur(), (0, 1));
+        t.keys("<C-r>");
+        assert_eq!(t.v.mode(), Mode::Normal);
+        // The block comes back as a block.
+        t.keys("P");
+        assert_eq!(t.text(), "abcd\nefgh\nijkl");
+        t.keys("u");
+        assert_eq!(t.text(), "ad\neh\nijkl");
+        t.keys("u");
+        assert_eq!(t.text(), "abcd\nefgh\nijkl");
+
+        // Putting past the end pads short lines and adds missing ones.
+        let mut t = T::new("ab\ncd\nef");
+        t.keys("<C-v>jy");
+        assert_eq!(t.cur(), (0, 0));
+        t.keys("G$p");
+        assert_eq!(t.text(), "ab\ncd\nefa\n  c");
+        // Text after the put stays lined up; a count repeats each row.
+        let mut t = T::new("ab\nx\n12345\n12345");
+        t.keys("<C-v>ljy");
+        assert_eq!(t.clip, None);
+        t.keys("2j2p");
+        assert_eq!(t.text(), "ab\nx\n1abab2345\n1x x 2345");
+
+        // Ctrl-q works too; x deletes; D runs to each line's end.
+        let mut t = T::new("abcd\nabcd");
+        t.keys("l<C-q>jx");
+        assert_eq!(t.text(), "acd\nacd");
+        let mut t = T::new("abcd\nabcd");
+        t.keys("l<C-v>jD");
+        assert_eq!(t.text(), "a\na");
+    }
+
+    #[test]
+    fn block_insert_append_change() {
+        let mut t = T::new("foo\nbar\nbaz");
+        t.keys("<C-v>jjI// <Esc>");
+        assert_eq!(t.text(), "// foo\n// bar\n// baz");
+        assert_eq!(t.cur(), (0, 0));
+        assert_eq!(t.v.mode(), Mode::Normal);
+        // One undo step, back at the block's corner.
+        t.keys("u");
+        assert_eq!(t.text(), "foo\nbar\nbaz");
+        assert_eq!(t.cur(), (0, 0));
+
+        // I skips lines too short to reach the block.
+        let mut t = T::new("abc\n\nabc");
+        t.keys("l<C-v>jjI-<Esc>");
+        assert_eq!(t.text(), "a-bc\n\na-bc");
+
+        // A appends after the block, padding short lines.
+        let mut t = T::new("abc\nx\nabc");
+        t.keys("l<C-v>jjlA!<Esc>");
+        assert_eq!(t.text(), "abc!\nx  !\nabc!");
+        // After $ it appends at each line's end.
+        let mut t = T::new("a\nbbb\ncc");
+        t.keys("<C-v>jj$A;<Esc>");
+        assert_eq!(t.text(), "a;\nbbb;\ncc;");
+
+        // c replaces the block on every line that reaches it.
+        let mut t = T::new("ij\nabcd\nefgh");
+        t.keys("l<C-v>jjlcXY<Esc>");
+        assert_eq!(t.text(), "iXY\naXYd\neXYh");
+        // C changes to the end of each line.
+        let mut t = T::new("abcd\nefgh");
+        t.keys("l<C-v>jC=<Esc>");
+        assert_eq!(t.text(), "a=\ne=");
+
+        // Typing that leaves the first line is not copied.
+        let mut t = T::new("ab\ncd");
+        t.keys("<C-v>jIx<CR>y<Esc>");
+        assert_eq!(t.text(), "x\nyab\ncd");
+    }
+
+    #[test]
+    fn block_shape_and_other_operators() {
+        // The block keeps its column across a short line.
+        let mut t = T::new("abcdef\nab\nabcdef");
+        t.keys("3l<C-v>jj");
+        assert_eq!(t.v.selection().unwrap().block, Some((3, 3)));
+        t.keys("d");
+        assert_eq!(t.text(), "abcef\nab\nabcef");
+
+        let mut t = T::new("abc\nabc");
+        t.keys("<C-v>jlrx");
+        assert_eq!(t.text(), "xxc\nxxc");
+        let mut t = T::new("ab\ncd");
+        t.keys("<C-v>jlU");
+        assert_eq!(t.text(), "AB\nCD");
+        t.keys("<C-v>j~");
+        assert_eq!(t.text(), "aB\ncD");
+
+        // o goes to the opposite corner, O to the other end of the line.
+        let mut t = T::new("abcd\nabcd");
+        t.keys("l<C-v>jlo");
+        assert_eq!(t.cur(), (0, 1));
+        t.keys("O");
+        assert_eq!(t.cur(), (0, 2));
+        assert_eq!(t.v.selection().unwrap().block, Some((1, 2)));
+        t.keys("d");
+        assert_eq!(t.text(), "ad\nad");
+
+        // > and < shift the text from the block's left edge.
+        let mut t = T::new("ab\nab");
+        t.keys("l<C-v>j>");
+        assert_eq!(t.text(), "a  b\na  b");
+        t.keys("<C-v>j<lt>");
+        assert_eq!(t.text(), "ab\nab");
+
+        // Switching between the visual modes, and leaving.
+        let mut t = T::new("ab\ncd");
+        t.keys("<C-v>");
+        assert_eq!(t.v.mode(), Mode::VisualBlock);
+        t.keys("v");
+        assert_eq!(t.v.mode(), Mode::Visual);
+        t.keys("<C-v>");
+        assert_eq!(t.v.mode(), Mode::VisualBlock);
+        t.keys("<C-v>");
+        assert_eq!(t.v.mode(), Mode::Normal);
+        t.keys("<C-v>j<Esc>");
+        assert_eq!(t.v.mode(), Mode::Normal);
+        // gv brings the block back.
+        t.keys("gv");
+        assert_eq!(t.v.mode(), Mode::VisualBlock);
+
+        // A block yanked to the clipboard pastes back as a block.
+        let mut t = T::new("ab\ncd\nef");
+        t.v.opts.unnamedplus = true;
+        t.keys("<C-v>jy");
+        assert_eq!(t.clip.as_deref(), Some("a\nc"));
+        t.keys("G$p");
+        assert_eq!(t.text(), "ab\ncd\nefa\n  c");
     }
 
     #[test]
@@ -4703,7 +5454,8 @@ mod completion_tests {
 
     #[test]
     fn begin_completion_adds_the_end() {
-        let r = run("", "i\\begin{itemiz\t");
+        // itemize and beamer's itemize*: Tab picks the first, Enter takes it.
+        let r = run("", "i\\begin{itemiz\t\n");
         assert_eq!(r, "\\begin{itemize}\n  \\item |\n\\end{itemize}");
         let r = run("  ", "A\\begin{tabula\t\n");
         assert_eq!(r, "  \\begin{tabular}{|}\n    \n  \\end{tabular}");
@@ -4736,6 +5488,183 @@ mod completion_tests {
     fn dot_repeats_the_completed_text() {
         let r = run("\n", "i\\textbf\tx\x1bj.");
         assert_eq!(r, "\\textbf{x}\n\\textbf{|x}");
+    }
+
+    /// Type `keys` (same escapes as [`run_with`]) into a fresh Vim and return
+    /// it with its buffer.
+    fn typed(text: &str, keys: &str) -> (Vim, Buffer) {
+        let mut v = vim();
+        let mut b = Buffer::from_str(text);
+        for c in keys.chars() {
+            let key = match c {
+                '\t' => Key::Tab,
+                '\n' => Key::Enter,
+                '\x1b' => Key::Esc,
+                '\x08' => Key::Backspace,
+                '\x0f' => Key::BackTab,
+                '\x05' => Key::Ctrl('e'),
+                '\x02' => Key::Down,
+                c => Key::Char(c),
+            };
+            v.handle_key(&mut b, key, &mut || None);
+        }
+        (v, b)
+    }
+
+    fn texts(v: &Vim) -> Vec<String> {
+        v.completion()
+            .map(|m| m.items.iter().map(|i| i.text.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_menu_opens_by_itself_with_nothing_picked() {
+        // After `\begin{` every environment is offered at once.
+        let (v, _) = typed("", "i\\begin{");
+        let m = v.completion().expect("menu after \\begin{");
+        assert_eq!(m.selected, None);
+        assert!(m.items.len() > 150, "{}", m.items.len());
+        assert_eq!(&texts(&v)[..3], ["itemize", "enumerate", "figure"]);
+        // Commands after a backslash and a letter, not after a bare `\`.
+        assert!(typed("", "i\\").0.completion().is_none());
+        assert!(typed("", "i\\s").0.completion().is_some());
+        // Words after three letters.
+        assert!(typed("Integration\n", "GoIn").0.completion().is_none());
+        assert_eq!(texts(&typed("Integration\n", "GoInt").0), ["Integration"]);
+        // Nothing offered beyond what is typed: no menu.
+        assert!(typed("", "i\\textbf").0.completion().is_none());
+        // Off with the setting, or with Tab completion itself.
+        let mut v = vim();
+        v.opts.autocomplete = false;
+        assert_eq!(run_with(&mut v, "", "i\\begin{"), "\\begin{|}");
+        assert!(v.completion().is_none());
+        // Tab still completes when it is off.
+        let mut v = vim();
+        v.opts.autocomplete = false;
+        assert_eq!(run_with(&mut v, "", "i\\textbf\t"), "\\textbf{|}");
+    }
+
+    #[test]
+    fn enter_and_arrows_work_as_usual_until_tab_picks() {
+        // Enter with an untouched menu breaks the line.
+        let r = run("", "i\\sec\nx");
+        assert_eq!(r, "\\sec\nx|");
+        // Down moves the cursor.
+        let (v, _) = typed("a\nb", "A\\sec\x02");
+        assert_eq!((v.cursor.line, v.completion().is_none()), (1, true));
+        // Typing on keeps narrowing; a space closes the menu.
+        let (mut v, mut b) = typed("", "i\\subs");
+        assert!(texts(&v).iter().all(|t| t.starts_with("\\subs")));
+        v.handle_key(&mut b, Key::Char(' '), &mut || None);
+        assert!(v.completion().is_none());
+    }
+
+    #[test]
+    fn tab_and_shift_tab_cycle() {
+        let (mut v, mut b) = typed("", "i\\sec");
+        let all = texts(&v);
+        let n = all.len();
+        assert!(n >= 3);
+        let mut tab = |v: &mut Vim, k: Key| {
+            v.handle_key(&mut b, k, &mut || None);
+            v.completion().unwrap().selected
+        };
+        assert_eq!(tab(&mut v, Key::Tab), Some(0));
+        assert_eq!(tab(&mut v, Key::Tab), Some(1));
+        assert_eq!(tab(&mut v, Key::BackTab), Some(0));
+        // Shift+Tab wraps to the end, Tab wraps to the start.
+        assert_eq!(tab(&mut v, Key::BackTab), Some(n - 1));
+        assert_eq!(tab(&mut v, Key::Tab), Some(0));
+        // Once picked, the arrows move through the menu too.
+        assert_eq!(tab(&mut v, Key::Down), Some(1));
+        assert_eq!(tab(&mut v, Key::Up), Some(0));
+        // Shift+Tab on a fresh menu starts from the end.
+        let (mut v, mut b) = typed("", "i\\sec");
+        v.handle_key(&mut b, Key::BackTab, &mut || None);
+        assert_eq!(v.completion().unwrap().selected, Some(n - 1));
+        v.handle_key(&mut b, Key::Enter, &mut || None);
+        assert!(b.to_string().starts_with(&all[n - 1]), "{}", b.to_string());
+        // The selection is not typed in until Enter.
+        let (_, b) = typed("", "i\\sec\t\t");
+        assert_eq!(b.to_string(), "\\sec");
+    }
+
+    #[test]
+    fn ctrl_e_dismisses_until_the_word_changes() {
+        let (mut v, mut b) = typed("", "i\\sec\x05");
+        assert!(v.completion().is_none());
+        v.handle_key(&mut b, Key::Char('t'), &mut || None);
+        assert!(v.completion().is_none());
+        // A new command can pop up again.
+        for k in " \\emp".chars() {
+            v.handle_key(&mut b, Key::Char(k), &mut || None);
+        }
+        assert!(v.completion().is_some());
+    }
+
+    #[test]
+    fn many_environments_begin_and_end() {
+        let cases = [
+            (
+                "enumerate",
+                "\\begin{enumerate}\n  \\item |\n\\end{enumerate}",
+            ),
+            ("align*", "\\begin{align*}\n  |\n\\end{align*}"),
+            (
+                "tikzpicture",
+                "\\begin{tikzpicture}\n  |\n\\end{tikzpicture}",
+            ),
+            ("bmatrix", "\\begin{bmatrix}\n  |\n\\end{bmatrix}"),
+            ("lstlisting", "\\begin{lstlisting}\n  |\n\\end{lstlisting}"),
+            (
+                "questions",
+                "\\begin{questions}\n  \\question |\n\\end{questions}",
+            ),
+            ("minted", "\\begin{minted}{|}\n  \n\\end{minted}"),
+            ("tabularx", "\\begin{tabularx}{|}\n  \n\\end{tabularx}"),
+        ];
+        for (env, want) in cases {
+            // Type most of the name, pick it with Tab, accept with Enter.
+            let part: String = env.chars().take(env.chars().count() - 1).collect();
+            let (v, b) = typed("", &format!("i\\begin{{{part}"));
+            let i = texts(&v)
+                .iter()
+                .position(|t| t == env)
+                .unwrap_or_else(|| panic!("{env} not offered"));
+            let mut v = v;
+            let mut b = b;
+            for _ in 0..=i {
+                v.handle_key(&mut b, Key::Tab, &mut || None);
+            }
+            if v.completion().is_some() {
+                v.handle_key(&mut b, Key::Enter, &mut || None);
+            }
+            let mut text = b.to_string();
+            let mut lines: Vec<String> = text.lines().map(String::from).collect();
+            let c = v.cursor;
+            let mut l: Vec<char> = lines[c.line].chars().collect();
+            l.insert(c.col.min(l.len()), '|');
+            lines[c.line] = l.into_iter().collect();
+            text = lines.join("\n");
+            assert_eq!(text, want, "{env}");
+        }
+        // Environments defined in the file come with "defined here".
+        let (v, _) = typed("\\newtheorem{mythm}{Theorem}\n", "Go\\begin{myt");
+        let m = v.completion().unwrap();
+        assert_eq!(
+            (m.items[0].text.as_str(), m.items[0].detail.as_str()),
+            ("mythm", "defined here")
+        );
+        // Built-in ones say what kind they are.
+        let (v, _) = typed("", "i\\begin{pmatri");
+        assert_eq!(v.completion().unwrap().items[0].detail, "matrix");
+        // \end{ offers the open environment first, by itself.
+        let (v, _) = typed("\\begin{tikzpicture}\n\\begin{scope}\n", "Go\\end{");
+        assert_eq!(texts(&v)[0], "scope");
+        assert_eq!(
+            run("\\begin{scope}\nx", "Go\\end{\t\n"),
+            "\\begin{scope}\nx\n\\end{scope}|"
+        );
     }
 
     #[test]

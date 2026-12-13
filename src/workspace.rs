@@ -147,6 +147,11 @@ pub struct Workspace {
     upload_rx: Option<Receiver<Vec<PathBuf>>>,
     /// The last dictionary error shown, so it is shown once.
     spell_error: Option<String>,
+    /// Word count of the document, when shown.
+    stats: Option<crate::wordcount::Counts>,
+    /// What the count was made from (main file, buffer versions) and when.
+    stats_key: Option<u64>,
+    stats_at: Option<Instant>,
     has_zenity: bool,
 }
 
@@ -281,6 +286,9 @@ impl Workspace {
             closed: false,
             upload_rx: None,
             spell_error: None,
+            stats: None,
+            stats_key: None,
+            stats_at: None,
             has_zenity: Path::new("/usr/bin/zenity").exists(),
             project,
         };
@@ -320,6 +328,7 @@ impl Workspace {
         self.vim.opts.unnamedplus = s.clipboard_unnamedplus;
         self.vim.opts.autopairs = s.autopairs;
         self.vim.opts.complete = s.tab_complete;
+        self.vim.opts.autocomplete = s.complete_while_typing;
         self.vim.opts.spell = s.spell_check;
         self.pdf.set_tint(s.pdf_theme_colors.then_some(Tint {
             paper: c.bg,
@@ -975,6 +984,9 @@ impl Workspace {
         self.poll_history();
         self.poll_index(&ctx);
         self.poll_spell(&ctx, &sh.settings.spell_dict);
+        if sh.settings.show_word_count {
+            self.update_stats(&ctx);
+        }
         if let Some(rx) = &self.upload_rx
             && let Ok(paths) = rx.try_recv()
         {
@@ -1294,7 +1306,7 @@ impl Workspace {
             .frame(status_frame)
             .exact_size(sh.look.base_size * 2.0 + 6.0)
             .show(ui, |ui| {
-                self.status_line(ui, &c);
+                self.status_line(ui, &c, sh.settings.show_word_count);
             });
 
         // ---------------------------------------------------------------- log
@@ -1591,7 +1603,109 @@ impl Workspace {
         }
     }
 
-    fn status_line(&mut self, ui: &mut egui::Ui, c: &Colors) {
+    /// Recount the document when it changed (at most a few times a second
+    /// while typing) and every few seconds for changes made outside.
+    fn update_stats(&mut self, ctx: &egui::Context) {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.project.meta.main_file.hash(&mut h);
+        let mut versions: Vec<(&PathBuf, u64)> = self
+            .docs
+            .iter()
+            .filter_map(|(p, d)| match d {
+                Doc::Text { buf, .. } => Some((p, buf.version())),
+                _ => None,
+            })
+            .collect();
+        versions.sort();
+        versions.hash(&mut h);
+        let key = h.finish();
+        let changed = self.stats_key != Some(key);
+        let age = self.stats_at.map(|t| t.elapsed());
+        let due = match age {
+            None => true,
+            Some(a) => (changed && a >= Duration::from_millis(400)) || a >= Duration::from_secs(5),
+        };
+        if !due {
+            if changed {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+            return;
+        }
+        let files = self.files.clone();
+        let docs = &self.docs;
+        let read = |rel: &str| -> Option<String> {
+            if let Some(Doc::Text { buf, .. }) = docs.get(Path::new(rel)) {
+                return Some(buf.to_string());
+            }
+            let path = files.join(rel);
+            let meta = std::fs::metadata(&path).ok()?;
+            if !meta.is_file() || meta.len() > 8 * 1024 * 1024 {
+                return None;
+            }
+            std::fs::read(&path)
+                .ok()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        };
+        self.stats = crate::wordcount::count(&self.project.meta.main_file, &read);
+        self.stats_key = Some(key);
+        self.stats_at = Some(Instant::now());
+    }
+
+    /// Words · Headers · Math inline · Math display of the whole document,
+    /// drawn in the status line's row.
+    fn stats_inline(&mut self, ui: &mut egui::Ui, c: &Colors) {
+        use crate::wordcount::thousands;
+        let text = |t: String, color: Color32| {
+            egui::Label::new(RichText::new(t).monospace().color(color)).selectable(false)
+        };
+        let row = ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add(text("│  ".into(), c.faint));
+            let Some(s) = self.stats else {
+                ui.add(text("no main document to count".into(), c.dim));
+                return;
+            };
+            let items = [
+                ("Words", s.words()),
+                ("Headers", s.headers),
+                ("Math inline", s.math_inline),
+                ("Math display", s.math_display),
+            ];
+            for (k, (name, n)) in items.into_iter().enumerate() {
+                if k > 0 {
+                    ui.add(text("  ·  ".into(), c.faint));
+                }
+                ui.add(text(format!("{name} "), c.dim));
+                ui.add(text(thousands(n), c.fg));
+            }
+        });
+        // The counters show the details on hover.
+        let resp = ui.interact(
+            row.response.rect,
+            ui.scope_id().with("word-count"),
+            egui::Sense::hover(),
+        );
+        if let Some(s) = self.stats {
+            let main = &self.project.meta.main_file;
+            let others = s.files.saturating_sub(1);
+            let scope = match others {
+                0 => format!("The whole document: {main}."),
+                1 => format!("The whole document: {main} and 1 file it includes."),
+                n => format!("The whole document: {main} and {n} files it includes."),
+            };
+            resp.on_hover_text(format!(
+                "{scope}\n\nWords in text: {}\nWords in headers: {}\nWords in captions: {}\n\n\
+                 Only the body counts, not the preamble. Commands, comments, math, code \
+                 and labels, citations or file names are not words.",
+                thousands(s.text_words),
+                thousands(s.header_words),
+                thousands(s.caption_words),
+            ));
+        }
+    }
+
+    fn status_line(&mut self, ui: &mut egui::Ui, c: &Colors, show_stats: bool) {
         let rect = ui.max_rect();
         let mode = self.vim.mode();
         let (label, color) = match mode {
@@ -1600,6 +1714,7 @@ impl Workspace {
             Mode::Replace => ("REPLACE", c.error),
             Mode::Visual => ("VISUAL", c.syn_command),
             Mode::VisualLine => ("V-LINE", c.syn_command),
+            Mode::VisualBlock => ("V-BLOCK", c.syn_command),
             Mode::Command => ("COMMAND", c.warning),
         };
         ui.horizontal_centered(|ui| {
@@ -1642,6 +1757,9 @@ impl Workspace {
                         .monospace()
                         .color(c.fg),
                     );
+                }
+                if show_stats {
+                    self.stats_inline(ui, c);
                 }
                 if let Some((msg, err)) = self.vim.message() {
                     ui.label(RichText::new(msg).monospace().color(if err {
