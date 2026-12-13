@@ -14,7 +14,7 @@ use crate::editor::buffer::{Buffer, Pos};
 use crate::editor::complete::ProjectIndex;
 use crate::editor::view::EditorView;
 use crate::editor::vim::{Effect, Mode, Vim};
-use crate::git::{self, Commit};
+use crate::git::{self, Commit, RefName, Refs, Signature};
 use crate::pdf::{PdfAction, PdfViewer, Tint};
 use crate::project::Project;
 use crate::theme::Colors;
@@ -56,6 +56,17 @@ enum RightPane {
     History,
 }
 
+/// What a branch or tag operation may have changed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum RefKind {
+    /// Only branches or tags.
+    Refs,
+    /// The files too (switching, merging): open files are reloaded.
+    Files,
+    /// Deleting this branch; git may refuse when its versions would be lost.
+    DeleteBranch(String),
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum GitOp {
     Auto,
@@ -91,6 +102,36 @@ enum Modal {
         name: String,
         desc: String,
     },
+    NewBranch {
+        name: String,
+        /// A commit, or `HEAD`.
+        start: String,
+        /// How the start is described ("the current version", a hash).
+        label: String,
+        switch: bool,
+    },
+    RenameBranch {
+        old: String,
+        name: String,
+    },
+    /// `force`: git refused because the branch has versions found nowhere else.
+    DeleteBranch {
+        name: String,
+        force: bool,
+    },
+    Merge {
+        name: String,
+        into: String,
+    },
+    NewTag {
+        name: String,
+        message: String,
+        target: String,
+        label: String,
+    },
+    DeleteTag {
+        name: String,
+    },
 }
 
 #[derive(Default)]
@@ -99,9 +140,16 @@ struct History {
     loading: Option<Receiver<Result<Vec<Commit>, String>>>,
     selected: Option<String>,
     patch: Option<(String, String)>,
-    patch_rx: Option<Receiver<(String, Result<String, String>)>>,
+    /// The selected version's signature (`None` inside: not signed).
+    signature: Option<(String, Option<Signature>)>,
+    patch_rx: Option<Receiver<PatchLoad>>,
     error: Option<String>,
+    refs: Refs,
+    refs_rx: Option<Receiver<Result<Refs, String>>>,
 }
+
+/// A version's patch and signature.
+type PatchLoad = (String, Result<String, String>, Option<Signature>);
 
 pub struct Workspace {
     pub project: Project,
@@ -139,11 +187,20 @@ pub struct Workspace {
     last_commit: Option<(SystemTime, String)>,
     right: RightPane,
     history: History,
+    /// A branch or tag operation running in the background.
+    ref_rx: Option<(Receiver<Result<String, String>>, RefKind)>,
+    /// The "Branches & tags" window is open.
+    git_manager: bool,
     modal: Option<Modal>,
     last_edit: Option<Instant>,
     compile_due: Option<Instant>,
     file_check_at: Instant,
     closed: bool,
+    /// Cursor positions saved when the project was last closed, for files
+    /// not opened yet this time.
+    remembered: HashMap<PathBuf, Pos>,
+    /// Whether opening a file goes to its remembered position.
+    restore_positions: bool,
     upload_rx: Option<Receiver<Vec<PathBuf>>>,
     /// The last dictionary error shown, so it is shown once.
     spell_error: Option<String>,
@@ -218,6 +275,30 @@ fn is_prose_source(p: &Path) -> bool {
         .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "tex" | "ltx"))
 }
 
+/// What starts a line comment in this file, for `gc`. TeX and its
+/// relatives use `%`; files with no line comments (Markdown, plain text)
+/// have none.
+fn comment_marker(p: &Path) -> Option<&'static str> {
+    let name = p.file_name()?.to_str()?.to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "makefile" | "latexmkrc" | ".latexmkrc" | ".gitignore"
+    ) {
+        return Some("#");
+    }
+    let ext = p.extension().and_then(|e| e.to_str())?.to_ascii_lowercase();
+    match ext.as_str() {
+        "tex" | "ltx" | "sty" | "cls" | "tikz" | "bib" | "bst" | "dtx" | "ins" | "def" | "cfg"
+        | "clo" | "fd" | "bbx" | "cbx" | "lbx" | "pgf" | "mp" | "m" => Some("%"),
+        "py" | "sh" | "bash" | "zsh" | "toml" | "yml" | "yaml" | "r" | "pl" | "rb" | "conf"
+        | "cmake" | "mk" | "gp" | "gnuplot" => Some("#"),
+        "lua" | "hs" | "sql" => Some("--"),
+        "c" | "h" | "cpp" | "hpp" | "cc" | "rs" | "js" | "ts" | "java" | "go" | "asy" => Some("//"),
+        "vim" => Some("\""),
+        _ => None,
+    }
+}
+
 fn is_tex_source(p: &Path) -> bool {
     p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
@@ -225,6 +306,15 @@ fn is_tex_source(p: &Path) -> bool {
             "tex" | "ltx" | "sty" | "cls" | "tikz"
         )
     })
+}
+
+/// A saved relative path, if it stays inside the project.
+fn safe_rel(s: &str) -> Option<PathBuf> {
+    let p = PathBuf::from(s);
+    let ok = !s.is_empty()
+        && p.components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    ok.then_some(p)
 }
 
 fn mtime(p: &Path) -> Option<SystemTime> {
@@ -279,11 +369,15 @@ impl Workspace {
             last_commit: None,
             right: RightPane::Pdf,
             history: History::default(),
+            ref_rx: None,
+            git_manager: false,
             modal: None,
             last_edit: None,
             compile_due: None,
             file_check_at: Instant::now(),
             closed: false,
+            remembered: HashMap::new(),
+            restore_positions: false,
             upload_rx: None,
             spell_error: None,
             stats: None,
@@ -295,12 +389,35 @@ impl Workspace {
         ws.apply_settings(settings, colors);
         // Expand the folders of the main file.
         let main = PathBuf::from(&ws.project.meta.main_file);
+        let mut restore = None;
         let mut anc = main.parent();
         while let Some(a) = anc.filter(|a| !a.as_os_str().is_empty()) {
             ws.expanded.insert(a.to_path_buf());
             anc = a.parent();
         }
-        let first = if ws.files.join(&main).is_file() {
+        // Positions from last time, unless they are too old to be useful.
+        if let Some(p) = ws
+            .project
+            .load_positions()
+            .filter(|p| p.fresh(crate::project::now(), settings.restore_position_days))
+        {
+            for (f, [line, col]) in &p.cursors {
+                if let Some(f) = safe_rel(f) {
+                    ws.remembered.insert(f, Pos::new(*line, *col));
+                }
+            }
+            ws.restore_positions = settings.restore_position;
+            if ws.restore_positions {
+                restore = p
+                    .file
+                    .as_deref()
+                    .and_then(safe_rel)
+                    .filter(|f| ws.files.join(f).is_file());
+            }
+        }
+        let first = if let Some(f) = restore {
+            Some(f)
+        } else if ws.files.join(&main).is_file() {
             Some(main)
         } else {
             let mut v = Vec::new();
@@ -425,9 +542,13 @@ impl Workspace {
                     } else {
                         &text[..]
                     };
+                    // Where the cursor was when the project was last closed.
+                    let remembered = self.remembered.remove(&rel);
                     Doc::Text {
                         buf: Buffer::from_str(body),
-                        cursor: Pos::default(),
+                        cursor: remembered
+                            .filter(|_| self.restore_positions)
+                            .unwrap_or_default(),
                         mtime: mtime(&path),
                         eol,
                     }
@@ -743,7 +864,7 @@ impl Workspace {
     // ------------------------------------------------------------------ git
 
     fn start_commit(&mut self, op: GitOp, message: String, restore_to: Option<(String, String)>) {
-        if self.git_rx.is_some() {
+        if self.git_rx.is_some() || self.ref_rx.is_some() {
             return;
         }
         let _ = self.save_all();
@@ -803,21 +924,111 @@ impl Workspace {
     fn load_history(&mut self) {
         let dir = self.files.clone();
         let (tx, rx) = channel();
+        let (rtx, rrx) = channel();
         std::thread::spawn(move || {
+            let _ = rtx.send(git::refs(&dir));
             let _ = tx.send(git::log(&dir, 2000));
         });
         self.history.loading = Some(rx);
+        self.history.refs_rx = Some(rrx);
     }
 
     fn load_patch(&mut self, hash: String) {
         let dir = self.files.clone();
         let (tx, rx) = channel();
         self.history.selected = Some(hash.clone());
+        let sign = git::signing();
         std::thread::spawn(move || {
             let r = git::show(&dir, &hash);
-            let _ = tx.send((hash, r));
+            let sig = git::signature(&dir, &hash, &sign).ok().flatten();
+            let _ = tx.send((hash, r, sig));
         });
         self.history.patch_rx = Some(rx);
+    }
+
+    fn git_busy(&self) -> bool {
+        self.git_rx.is_some() || self.ref_rx.is_some()
+    }
+
+    /// Run a branch or tag operation in the background (it may commit, and
+    /// GPG may ask for a passphrase).
+    fn start_ref_op(
+        &mut self,
+        sh: &mut Shared,
+        kind: RefKind,
+        op: impl FnOnce(&Path) -> Result<String, String> + Send + 'static,
+    ) {
+        if self.git_busy() {
+            sh.toasts.info("Git is busy. Try again in a moment.");
+            return;
+        }
+        let _ = self.save_all();
+        let dir = self.files.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(op(&dir));
+        });
+        self.ref_rx = Some((rx, kind));
+    }
+
+    fn poll_refs(&mut self, ctx: &egui::Context, sh: &mut Shared) {
+        let Some((rx, kind)) = &self.ref_rx else {
+            return;
+        };
+        let r = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(150));
+                return;
+            }
+            Err(_) => Err("The git operation stopped unexpectedly".into()),
+        };
+        let kind = kind.clone();
+        self.ref_rx = None;
+        match r {
+            Ok(msg) => sh.toasts.success(msg),
+            Err(e) => match &kind {
+                RefKind::DeleteBranch(name) if git::is_unmerged_error(&e) => {
+                    self.modal = Some(Modal::DeleteBranch {
+                        name: name.clone(),
+                        force: true,
+                    });
+                }
+                _ => sh.toasts.error(format!("Git: {e}")),
+            },
+        }
+        if kind == RefKind::Files {
+            // The files on disk are now the other branch's.
+            self.reload_changed(true);
+            self.rescan();
+            if self.current.is_none() {
+                let main = PathBuf::from(&self.project.meta.main_file);
+                if self.files.join(&main).is_file() {
+                    self.open_file(ctx, &main, None);
+                }
+            }
+            self.start_compile();
+        }
+        if let Ok(log) = git::log(&self.files, 1)
+            && let Some(c) = log.first()
+        {
+            self.last_commit = Some((SystemTime::now(), c.short.clone()));
+        }
+        self.load_history();
+        self.project.touch();
+    }
+
+    /// Wait for a running branch or tag operation (before something else
+    /// touches the repository); its result is still handled next frame.
+    fn wait_for_ref_op(&mut self, timeout: Duration) {
+        if let Some((rx, kind)) = self.ref_rx.take() {
+            let r = rx
+                .recv_timeout(timeout)
+                .unwrap_or_else(|_| Err("Git took too long".into()));
+            let (tx, rx) = channel();
+            let _ = tx.send(r);
+            self.ref_rx = Some((rx, kind));
+        }
     }
 
     fn poll_history(&mut self) {
@@ -834,10 +1045,20 @@ impl Workspace {
             }
         }
         if let Some(rx) = &self.history.patch_rx
-            && let Ok((hash, r)) = rx.try_recv()
+            && let Ok((hash, r, sig)) = rx.try_recv()
         {
             self.history.patch_rx = None;
+            self.history.signature = Some((hash.clone(), sig));
             self.history.patch = Some((hash, r.unwrap_or_else(|e| e)));
+        }
+        if let Some(rx) = &self.history.refs_rx
+            && let Ok(r) = rx.try_recv()
+        {
+            self.history.refs_rx = None;
+            match r {
+                Ok(r) => self.history.refs = r,
+                Err(e) => self.history.error = Some(e),
+            }
         }
     }
 
@@ -848,9 +1069,39 @@ impl Workspace {
         if let Some(rx) = self.git_rx.take() {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
+        self.wait_for_ref_op(Duration::from_secs(30));
         if let Ok(Some(hash)) = git::commit_all(&self.files, message) {
             self.last_commit = Some((SystemTime::now(), hash));
         }
+    }
+
+    /// Remember the open file and every file's cursor for next time.
+    fn save_positions(&self) {
+        if !self.project.dir.is_dir() {
+            return;
+        }
+        let mut p = crate::project::Positions {
+            saved: crate::project::now(),
+            file: self
+                .current
+                .as_ref()
+                .and_then(|f| f.to_str())
+                .map(String::from),
+            cursors: Default::default(),
+        };
+        // Files not opened this time keep their old positions.
+        let docs = self.docs.iter().filter_map(|(f, d)| match d {
+            Doc::Text { cursor, .. } => Some((f, *cursor)),
+            _ => None,
+        });
+        for (f, pos) in self.remembered.iter().map(|(f, p)| (f, *p)).chain(docs) {
+            if let Some(name) = f.to_str()
+                && self.files.join(f).is_file()
+            {
+                p.cursors.insert(name.to_string(), [pos.line, pos.col]);
+            }
+        }
+        let _ = self.project.save_positions(&p);
     }
 
     /// Save everything and record a final commit (synchronously).
@@ -861,11 +1112,13 @@ impl Workspace {
         self.closed = true;
         self.stash_cursor();
         let _ = self.save_all();
+        self.save_positions();
         self.compile_stop.stop();
         // Wait for a running commit so two never race.
         if let Some(rx) = self.git_rx.take() {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
+        self.wait_for_ref_op(Duration::from_secs(10));
         if settings.autocommit {
             let _ = git::commit_all(&self.files, "Auto-commit on close");
         }
@@ -981,6 +1234,7 @@ impl Workspace {
         let mut action = WsAction::None;
         self.poll_compile(&ctx);
         self.poll_git(&ctx, sh);
+        self.poll_refs(&ctx, sh);
         self.poll_history();
         self.poll_index(&ctx);
         self.poll_spell(&ctx, &sh.settings.spell_dict);
@@ -1008,7 +1262,7 @@ impl Workspace {
         }
 
         // Global shortcuts (taken before the editor sees them).
-        if self.modal.is_none() {
+        if self.modal.is_none() && !self.git_manager {
             let (format, save, build) = ctx.input_mut(|i| {
                 (
                     i.consume_key(
@@ -1400,13 +1654,14 @@ impl Workspace {
         // ---------------------------------------------------------------- editor
         if !pdf_only {
             egui::CentralPanel::no_frame().show(ui, |ui| {
-            let active = self.modal.is_none() && !*sh.show_settings;
+            let active = self.modal.is_none() && !self.git_manager && !*sh.show_settings;
             let font = sh.settings.editor_font_size;
             let cur = self.current.clone();
             let mut effects = Vec::new();
             let mut edited = false;
             self.vim.can_format = cur.as_deref().is_some_and(is_tex_source);
         self.vim.spell_file = cur.as_deref().is_some_and(is_prose_source);
+            self.vim.comment = cur.as_deref().and_then(comment_marker).map(String::from);
             match cur.as_ref().and_then(|c| self.docs.get_mut(c)) {
                 Some(Doc::Text { buf, .. }) => {
                     // Errors and warnings from the last compile, for the gutter.
@@ -1587,6 +1842,9 @@ impl Workspace {
             ctx.request_repaint();
         }
 
+        if self.git_manager && self.modal.is_none() {
+            self.git_manager_ui(&ctx, sh, &c);
+        }
         self.modals(&ctx, sh, &c);
         if matches!(action, WsAction::Home) {
             self.stash_cursor();
@@ -2288,6 +2546,218 @@ impl Workspace {
             .set_message("No PDF position for this line (compile first?)", true);
     }
 
+    /// The "Branches & tags" window.
+    fn git_manager_ui(&mut self, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
+        enum Act {
+            Switch(String),
+            Merge(String),
+            Rename(String),
+            Delete(String),
+            NewBranch,
+            NewTag,
+            Show(String),
+            DeleteTag(String),
+            Close,
+        }
+        let mut act = None;
+        let busy = self.git_busy();
+        let refs = self.history.refs.clone();
+        let cur = refs.current.clone();
+        let resp = egui::Modal::new(egui::Id::unique("git-manager")).show(ctx, |ui| {
+            ui.set_width(620.0);
+            ui.horizontal(|ui| {
+                ui.heading("Branches & tags");
+                if busy {
+                    ui.add(egui::Spinner::new().color(c.accent));
+                    ui.label(RichText::new("Working…").small().color(c.dim));
+                }
+            });
+            ui.label(
+                RichText::new(
+                    "A branch is a separate line of versions. Switching saves and commits \
+                     your work first, so nothing is lost.",
+                )
+                .small()
+                .color(c.dim),
+            );
+            ui.add_space(6.0);
+            // A row: name, details, and buttons (`buttons_w` wide) on the right.
+            let row = |ui: &mut egui::Ui,
+                       name: RichText,
+                       detail: String,
+                       buttons_w: f32,
+                       add: &mut dyn FnMut(&mut egui::Ui)| {
+                ui.horizontal(|ui| {
+                    let left = egui::Layout::left_to_right(egui::Align::Center);
+                    ui.allocate_ui_with_layout(egui::vec2(160.0, 20.0), left, |ui| {
+                        ui.set_min_width(160.0);
+                        ui.add(egui::Label::new(name).truncate().selectable(false));
+                    });
+                    let w = (ui.available_width() - buttons_w).max(60.0);
+                    ui.allocate_ui_with_layout(egui::vec2(w, 20.0), left, |ui| {
+                        ui.set_min_width(w);
+                        ui.add(
+                            egui::Label::new(RichText::new(detail).small().color(c.dim))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        add(ui)
+                    });
+                });
+            };
+            ui.add_enabled_ui(!busy, |ui| {
+                ui.label(RichText::new("Branches").strong().color(c.accent));
+                egui::ScrollArea::vertical()
+                    .id_salt("branches")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for b in &refs.branches {
+                            let name = if b.current {
+                                RichText::new(format!("● {}", b.name))
+                                    .strong()
+                                    .color(c.accent)
+                            } else {
+                                RichText::new(format!("  {}", b.name)).color(c.fg)
+                            };
+                            let detail =
+                                format!("{} · {} · {}", b.short, util::ago(b.time), b.subject);
+                            let buttons_w = if b.current { 80.0 } else { 300.0 };
+                            row(ui, name, detail, buttons_w, &mut |ui| {
+                                if !b.current {
+                                    if ui
+                                        .small_button("Delete")
+                                        .on_hover_text("Delete this branch")
+                                        .clicked()
+                                    {
+                                        act = Some(Act::Delete(b.name.clone()));
+                                    }
+                                    if let Some(cur) = &cur
+                                        && ui
+                                            .small_button("Merge")
+                                            .on_hover_text(format!(
+                                                "Bring the changes from {} into {cur}",
+                                                b.name
+                                            ))
+                                            .clicked()
+                                    {
+                                        act = Some(Act::Merge(b.name.clone()));
+                                    }
+                                }
+                                if ui.small_button("Rename").clicked() {
+                                    act = Some(Act::Rename(b.name.clone()));
+                                }
+                                if !b.current
+                                    && ui
+                                        .small_button("Switch")
+                                        .on_hover_text("Commit your work, then open this branch")
+                                        .clicked()
+                                {
+                                    act = Some(Act::Switch(b.name.clone()));
+                                }
+                            });
+                        }
+                    });
+                if cur.is_none() && !refs.branches.is_empty() {
+                    ui.label(
+                        RichText::new("Not on a branch right now.")
+                            .small()
+                            .color(c.warning),
+                    );
+                }
+                if ui.button("+ New branch…").clicked() {
+                    act = Some(Act::NewBranch);
+                }
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(RichText::new("Tags").strong().color(c.accent));
+                if refs.tags.is_empty() {
+                    ui.label(
+                        RichText::new("No tags yet. A tag names a version, e.g. \"submitted\".")
+                            .small()
+                            .color(c.dim),
+                    );
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("tags")
+                    .max_height(200.0)
+                    .show(ui, |ui| {
+                        for t in &refs.tags {
+                            let name = RichText::new(format!("🏷 {}", t.name)).color(c.fg);
+                            let detail =
+                                format!("{} · {} · {}", t.short, util::ago(t.time), t.message);
+                            row(ui, name, detail, 140.0, &mut |ui| {
+                                if ui.small_button("Delete").clicked() {
+                                    act = Some(Act::DeleteTag(t.name.clone()));
+                                }
+                                if ui
+                                    .small_button("Show")
+                                    .on_hover_text("Show this version in History")
+                                    .clicked()
+                                {
+                                    act = Some(Act::Show(t.commit.clone()));
+                                }
+                            });
+                        }
+                    });
+                if ui.button("+ New tag…").clicked() {
+                    act = Some(Act::NewTag);
+                }
+            });
+            ui.add_space(8.0);
+            if ui.button("Close").clicked() {
+                act = Some(Act::Close);
+            }
+        });
+        if resp.should_close() && act.is_none() {
+            act = Some(Act::Close);
+        }
+        let into = cur.unwrap_or_default();
+        match act {
+            None => {}
+            Some(Act::Close) => {
+                self.git_manager = false;
+                self.view.focus();
+            }
+            Some(Act::Switch(name)) => {
+                self.start_ref_op(sh, RefKind::Files, move |d| git::switch_branch(d, &name));
+            }
+            Some(Act::Merge(name)) => self.modal = Some(Modal::Merge { name, into }),
+            Some(Act::Rename(old)) => {
+                self.modal = Some(Modal::RenameBranch {
+                    name: old.clone(),
+                    old,
+                })
+            }
+            Some(Act::Delete(name)) => {
+                self.modal = Some(Modal::DeleteBranch { name, force: false })
+            }
+            Some(Act::NewBranch) => {
+                self.modal = Some(Modal::NewBranch {
+                    name: String::new(),
+                    start: "HEAD".into(),
+                    label: "the current version".into(),
+                    switch: true,
+                })
+            }
+            Some(Act::NewTag) => {
+                self.modal = Some(Modal::NewTag {
+                    name: String::new(),
+                    message: String::new(),
+                    target: "HEAD".into(),
+                    label: "the current version".into(),
+                })
+            }
+            Some(Act::Show(hash)) => {
+                self.git_manager = false;
+                self.right = RightPane::History;
+                self.load_patch(hash);
+            }
+            Some(Act::DeleteTag(name)) => self.modal = Some(Modal::DeleteTag { name }),
+        }
+    }
+
     fn history_pane(&mut self, ui: &mut egui::Ui, sh: &mut Shared, c: &Colors) {
         egui::Panel::top("hist-tools")
             .frame(
@@ -2303,6 +2773,19 @@ impl Workspace {
                             .small()
                             .color(c.dim),
                     );
+                    let branch = self
+                        .history
+                        .refs
+                        .current
+                        .clone()
+                        .unwrap_or_else(|| "no branch".into());
+                    if ui
+                        .button(format!("🔀 {branch}"))
+                        .on_hover_text("Branches and tags")
+                        .clicked()
+                    {
+                        self.git_manager = true;
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("✖")
@@ -2358,16 +2841,29 @@ impl Workspace {
                                         .to_string()
                                 })
                                 .unwrap_or_default();
-                            let text =
-                                RichText::new(format!("{time}  {}  {}", cm.short, cm.subject))
-                                    .color(if is_sel {
-                                        c.on_accent
-                                    } else if auto {
-                                        c.dim
-                                    } else {
-                                        c.fg
-                                    });
-                            let b = egui::Button::new(text)
+                            let font = egui::TextStyle::Button.resolve(ui.style());
+                            let base = if is_sel {
+                                c.on_accent
+                            } else if auto {
+                                c.dim
+                            } else {
+                                c.fg
+                            };
+                            let mut job = egui::text::LayoutJob::default();
+                            let mut add = |t: &str, color: Color32| {
+                                job.append(t, 0.0, egui::TextFormat::simple(font.clone(), color));
+                            };
+                            add(&format!("{time}  {}  ", cm.short), base);
+                            // Branches and tags on this version.
+                            for r in &cm.refs {
+                                let (t, color) = match r {
+                                    RefName::Tag(n) => (format!("🏷 {n}  "), c.warning),
+                                    RefName::Branch(n) => (format!("🔀 {n}  "), c.success),
+                                };
+                                add(&t, if is_sel { c.on_accent } else { color });
+                            }
+                            add(&cm.subject, base);
+                            let b = egui::Button::new(job)
                                 .fill(if is_sel {
                                     c.accent
                                 } else {
@@ -2421,7 +2917,47 @@ impl Workspace {
                         if ui.button("⬇ Download this version").clicked() {
                             self.export_version(sh, &cm.hash, &cm.short);
                         }
+                        if ui
+                            .button("🏷 Tag this version")
+                            .on_hover_text("Give this version a name")
+                            .clicked()
+                        {
+                            self.modal = Some(Modal::NewTag {
+                                name: String::new(),
+                                message: String::new(),
+                                target: cm.hash.clone(),
+                                label: format!("version {}", cm.short),
+                            });
+                        }
+                        if ui
+                            .button("🔀 Branch from here")
+                            .on_hover_text("Start a new branch at this version")
+                            .clicked()
+                        {
+                            self.modal = Some(Modal::NewBranch {
+                                name: String::new(),
+                                start: cm.hash.clone(),
+                                label: format!("version {}", cm.short),
+                                switch: true,
+                            });
+                        }
                     });
+                    match &self.history.signature {
+                        Some((h, Some(sig))) if *h == cm.hash => {
+                            let color = if sig.is_good() {
+                                c.success
+                            } else if sig.status == 'B' {
+                                c.error
+                            } else {
+                                c.warning
+                            };
+                            ui.label(RichText::new(format!("🔏 {}", sig.describe())).color(color));
+                        }
+                        Some((h, None)) if *h == cm.hash => {
+                            ui.label(RichText::new("Not signed").small().color(c.faint));
+                        }
+                        _ => {}
+                    }
                 });
             ui.separator();
             egui::ScrollArea::both()
@@ -2526,11 +3062,69 @@ impl Workspace {
                     ui.label("Description");
                     ui.add(egui::TextEdit::multiline(desc).desired_rows(2).desired_width(f32::INFINITY));
                 }
+                Modal::NewBranch { name, label, switch, .. } => {
+                    ui.heading("New branch");
+                    ui.label(RichText::new(format!("A separate line of versions, starting from {label}.")).color(c.dim));
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("e.g. second-draft").desired_width(f32::INFINITY));
+                    r.request_focus();
+                    ui.checkbox(switch, "Switch to it now");
+                    ok = enter && !name.trim().is_empty();
+                }
+                Modal::RenameBranch { old, name } => {
+                    ui.heading("Rename branch");
+                    ui.label(RichText::new(old.as_str()).color(c.dim));
+                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    r.request_focus();
+                    ok = enter && !name.trim().is_empty();
+                }
+                Modal::DeleteBranch { name, force } => {
+                    ui.heading("Delete branch");
+                    if *force {
+                        ui.label(format!("{name} has versions that are on no other branch."));
+                        ui.label(RichText::new("Deleting it loses those versions. Merge it first to keep them.").color(c.warning));
+                    } else {
+                        ui.label(format!("Delete the branch {name}?"));
+                        ui.label(RichText::new("Its versions stay if another branch has them; otherwise you are asked again.").small().color(c.dim));
+                    }
+                    // Losing versions takes a click, not a stray Enter.
+                    ok = enter && !*force;
+                }
+                Modal::Merge { name, into } => {
+                    ui.heading("Merge branch");
+                    ui.label(format!("Bring the changes from {name} into {into}?"));
+                    ui.label(RichText::new("Your work is committed first. If both branches change the same lines, the merge is undone and nothing changes.").small().color(c.dim));
+                    ok = enter;
+                }
+                Modal::NewTag { name, message, label, .. } => {
+                    ui.heading("New tag");
+                    ui.label(RichText::new(format!("Name {label}, e.g. \"submitted\" or \"v1.0\".")).color(c.dim));
+                    let r = ui.add(egui::TextEdit::singleline(name).hint_text("Tag name").desired_width(f32::INFINITY));
+                    if ui.memory(|m| m.focused().is_none()) {
+                        r.request_focus();
+                    }
+                    ui.label("Message (optional)");
+                    ui.add(egui::TextEdit::singleline(message).hint_text("Sent to the journal").desired_width(f32::INFINITY));
+                    if git::signing().enabled {
+                        ui.label(RichText::new("The tag will be signed with your GPG key.").small().color(c.dim));
+                    }
+                    ok = enter && !name.trim().is_empty();
+                }
+                Modal::DeleteTag { name } => {
+                    ui.heading("Delete tag");
+                    ui.label(format!("Delete the tag {name}?"));
+                    ui.label(RichText::new("The version it names stays in the history.").small().color(c.dim));
+                    ok = enter;
+                }
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 let label = match modal {
-                    Modal::Delete { .. } => "Delete",
+                    Modal::Delete { .. } | Modal::DeleteTag { .. } => "Delete",
+                    Modal::DeleteBranch { force: false, .. } => "Delete",
+                    Modal::DeleteBranch { force: true, .. } => "Delete anyway",
+                    Modal::NewBranch { .. } => "Create",
+                    Modal::Merge { .. } => "Merge",
+                    Modal::NewTag { .. } => "Tag",
                     Modal::Restore { .. } => "Restore",
                     Modal::Commit { .. } => "Commit",
                     Modal::SaveTemplate { .. } => "Save template",
@@ -2709,7 +3303,182 @@ impl Workspace {
                     Err(e) => sh.toasts.error(format!("Could not save template: {e}")),
                 }
             }
+            Modal::NewBranch {
+                name,
+                start,
+                switch,
+                ..
+            } => {
+                let kind = if switch {
+                    RefKind::Files
+                } else {
+                    RefKind::Refs
+                };
+                self.start_ref_op(sh, kind, move |d| {
+                    git::create_branch(d, &name, &start, switch)
+                });
+            }
+            Modal::RenameBranch { old, name } => {
+                self.start_ref_op(sh, RefKind::Refs, move |d| {
+                    git::rename_branch(d, &old, &name)
+                });
+            }
+            Modal::DeleteBranch { name, force } => {
+                let kind = RefKind::DeleteBranch(name.clone());
+                self.start_ref_op(sh, kind, move |d| git::delete_branch(d, &name, force));
+            }
+            Modal::Merge { name, .. } => {
+                self.start_ref_op(sh, RefKind::Files, move |d| git::merge(d, &name));
+            }
+            Modal::NewTag {
+                name,
+                message,
+                target,
+                ..
+            } => {
+                let sign = git::signing();
+                self.start_ref_op(sh, RefKind::Refs, move |d| {
+                    git::create_tag(d, &name, &target, &message, &sign)
+                });
+            }
+            Modal::DeleteTag { name } => {
+                self.start_ref_op(sh, RefKind::Refs, move |d| git::delete_tag(d, &name));
+            }
         }
         self.view.focus();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Open a project in a workspace, as the app does.
+    fn open_ws(ctx: &egui::Context, p: &Project, s: &Settings) -> Workspace {
+        let colors = Colors::from_palette(&crate::theme::Palette::fallback());
+        Workspace::open(ctx, p.clone(), s, &colors).unwrap()
+    }
+
+    /// A position that exists in the file: `line`, column 1 (or 0).
+    fn spot(ws: &Workspace, line: usize) -> Pos {
+        let Some(Doc::Text { buf, .. }) = ws.current.as_ref().and_then(|c| ws.docs.get(c)) else {
+            panic!("no text file open")
+        };
+        buf.clamp(Pos::new(line, 1), false)
+    }
+
+    #[test]
+    fn cursor_positions_come_back_until_they_are_too_old() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::project::Store::open(d.path().to_path_buf()).unwrap();
+        let p = store.create("Paper", "builtin-article").unwrap();
+        let ctx = egui::Context::default();
+        let mut s = Settings::default();
+        s.autocommit = false;
+        let (main, bib) = (PathBuf::from("main.tex"), PathBuf::from("references.bib"));
+
+        // First visit: move around two files, end in main.tex.
+        let mut ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.current.as_ref(), Some(&main));
+        assert_eq!(ws.vim.cursor, Pos::default());
+        ws.open_file(&ctx, &bib, None);
+        let bib_pos = spot(&ws, 3);
+        ws.vim.cursor = bib_pos;
+        ws.open_file(&ctx, &main, None);
+        let main_pos = spot(&ws, 6);
+        assert_ne!(main_pos, Pos::default());
+        ws.vim.cursor = main_pos;
+        ws.close(&s);
+        let saved = p.load_positions().unwrap();
+        assert_eq!(saved.file.as_deref(), Some("main.tex"));
+        assert_eq!(saved.cursors["main.tex"], [main_pos.line, main_pos.col]);
+        assert_eq!(saved.cursors["references.bib"], [bib_pos.line, bib_pos.col]);
+
+        // Back again: the same file and spot; the other file remembers too.
+        let mut ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.current.as_ref(), Some(&main));
+        assert_eq!(ws.vim.cursor, main_pos);
+        ws.open_file(&ctx, &bib, None);
+        assert_eq!(ws.vim.cursor, bib_pos);
+        ws.close(&s);
+
+        // It reopens in the file it was left in.
+        let mut ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.current.as_ref(), Some(&bib));
+        assert_eq!(ws.vim.cursor, bib_pos);
+        ws.open_file(&ctx, &main, None);
+        ws.close(&s);
+
+        // Turned off: start at the top of the main file, but keep the
+        // positions for when it is turned back on.
+        s.restore_position = false;
+        let mut ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.current.as_ref(), Some(&main));
+        assert_eq!(ws.vim.cursor, Pos::default());
+        ws.vim.cursor = main_pos;
+        ws.close(&s);
+        assert_eq!(
+            p.load_positions().unwrap().cursors["references.bib"],
+            [bib_pos.line, bib_pos.col]
+        );
+        s.restore_position = true;
+
+        // Too old: not used, and forgotten.
+        let mut old = p.load_positions().unwrap();
+        old.saved -= 91 * 86_400;
+        p.save_positions(&old).unwrap();
+        s.restore_position_days = 90;
+        let mut ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.current.as_ref(), Some(&main));
+        assert_eq!(ws.vim.cursor, Pos::default());
+        ws.close(&s);
+        assert!(
+            !p.load_positions()
+                .unwrap()
+                .cursors
+                .contains_key("references.bib")
+        );
+        // ...but with a longer limit the same age is fine.
+        let mut old = p.load_positions().unwrap();
+        old.saved -= 91 * 86_400;
+        old.cursors
+            .insert("main.tex".into(), [main_pos.line, main_pos.col]);
+        p.save_positions(&old).unwrap();
+        s.restore_position_days = 120;
+        let mut ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.vim.cursor, main_pos);
+        ws.close(&s);
+
+        // Positions past the end of a file that shrank are clamped, and
+        // paths leaving the project are ignored.
+        let mut odd = p.load_positions().unwrap();
+        odd.cursors.insert("main.tex".into(), [99_999, 5]);
+        odd.cursors.insert("../outside.tex".into(), [1, 1]);
+        odd.file = Some("../outside.tex".into());
+        p.save_positions(&odd).unwrap();
+        let ws = open_ws(&ctx, &p, &s);
+        assert_eq!(ws.current.as_ref(), Some(&main));
+        let Some(Doc::Text { buf, .. }) = ws.docs.get(&main) else {
+            panic!()
+        };
+        assert_eq!(ws.vim.cursor.line, buf.last_line());
+        assert!(!ws.remembered.keys().any(|k| k.starts_with("..")));
+    }
+
+    #[test]
+    fn comment_markers_by_file_type() {
+        let m = |p: &str| comment_marker(Path::new(p));
+        assert_eq!(m("main.tex"), Some("%"));
+        assert_eq!(m("chapters/Intro.TEX"), Some("%"));
+        assert_eq!(m("refs.bib"), Some("%"));
+        assert_eq!(m("style.sty"), Some("%"));
+        assert_eq!(m("plot.py"), Some("#"));
+        assert_eq!(m("Makefile"), Some("#"));
+        assert_eq!(m("latexmkrc"), Some("#"));
+        assert_eq!(m(".gitignore"), Some("#"));
+        assert_eq!(m("filter.lua"), Some("--"));
+        assert_eq!(m("code.rs"), Some("//"));
+        assert_eq!(m("notes.txt"), None);
+        assert_eq!(m("figure.png"), None);
     }
 }

@@ -101,6 +101,45 @@ impl Template {
     }
 }
 
+/// Where the cursor was in each file when the project was last closed.
+/// Kept next to `project.toml`, outside the git repository.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Positions {
+    /// When they were saved (Unix seconds).
+    pub saved: i64,
+    /// The file that was open, relative to `files/`.
+    pub file: Option<String>,
+    /// Line and column (from 0) per file, relative to `files/`.
+    pub cursors: std::collections::BTreeMap<String, [usize; 2]>,
+}
+
+impl Positions {
+    /// Whether these are recent enough to return to: saved less than
+    /// `max_days` days before `now`.
+    pub fn fresh(&self, now: i64, max_days: u32) -> bool {
+        let age = now.saturating_sub(self.saved);
+        age >= 0 && age < i64::from(max_days) * 86_400
+    }
+}
+
+impl Project {
+    fn positions_path(&self) -> PathBuf {
+        self.dir.join("positions.toml")
+    }
+
+    /// The saved positions, if there are any.
+    pub fn load_positions(&self) -> Option<Positions> {
+        let text = std::fs::read_to_string(self.positions_path()).ok()?;
+        toml::from_str(&text).ok()
+    }
+
+    pub fn save_positions(&self, p: &Positions) -> Result<(), String> {
+        let text = toml::to_string_pretty(p).map_err(|e| e.to_string())?;
+        util::write_atomic(&self.positions_path(), text.as_bytes()).map_err(|e| e.to_string())
+    }
+}
+
 pub fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
@@ -459,6 +498,34 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let s = Store::open(d.path().to_path_buf()).unwrap();
         (d, s)
+    }
+
+    #[test]
+    fn positions_round_trip_and_age() {
+        let (_d, s) = store();
+        let p = s.create("P", "builtin-article").unwrap();
+        assert_eq!(p.load_positions(), None);
+        let mut pos = Positions {
+            saved: 1_000_000,
+            file: Some("chapters/one two.tex".into()),
+            ..Default::default()
+        };
+        pos.cursors.insert("chapters/one two.tex".into(), [12, 4]);
+        pos.cursors.insert("main.tex".into(), [0, 0]);
+        p.save_positions(&pos).unwrap();
+        assert_eq!(p.load_positions(), Some(pos.clone()));
+        // Still inside git's ignore? It is outside files/ altogether.
+        assert!(!p.files_dir().join("positions.toml").exists());
+        let day = 86_400;
+        assert!(pos.fresh(1_000_000, 90));
+        assert!(pos.fresh(1_000_000 + 89 * day, 90));
+        assert!(!pos.fresh(1_000_000 + 90 * day, 90));
+        assert!(pos.fresh(1_000_000 + 90 * day, 91));
+        // A clock that went backwards does not count as fresh.
+        assert!(!pos.fresh(1_000_000 - day, 90));
+        // A broken file is ignored.
+        std::fs::write(p.dir.join("positions.toml"), "saved = [").unwrap();
+        assert_eq!(p.load_positions(), None);
     }
 
     #[test]

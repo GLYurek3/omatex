@@ -51,6 +51,9 @@ impl Toasts {
     }
 }
 
+/// GPG's secret keys and git's own `user.signingkey`.
+type GpgLookup = (Result<Vec<crate::git::GpgKey>, String>, Option<String>);
+
 /// Results of work done on background threads.
 pub enum JobMsg {
     Toast(String, ToastKind, Option<PathBuf>),
@@ -82,6 +85,11 @@ pub struct OmatexApp {
     pub show_settings: bool,
     title: String,
     pub startup_error: Option<String>,
+    /// GPG secret keys for the signing setting, loaded when Settings opens.
+    gpg_keys: Option<Result<Vec<crate::git::GpgKey>, String>>,
+    gpg_keys_rx: Option<Receiver<GpgLookup>>,
+    /// git's own `user.signingkey`.
+    git_signing_key: Option<String>,
 }
 
 impl OmatexApp {
@@ -110,6 +118,7 @@ impl OmatexApp {
                 Some("git was not found. Version history needs it: omarchy pkg add git".into());
         }
         let settings = Settings::load();
+        crate::git::set_signing(settings.signing());
         let mut app = Self {
             home: crate::home::HomeState::new(&store),
             store,
@@ -124,6 +133,9 @@ impl OmatexApp {
             show_settings: false,
             title: String::new(),
             startup_error,
+            gpg_keys: None,
+            gpg_keys_rx: None,
+            git_signing_key: None,
         };
         if let Some(id) = open_project {
             let found = app
@@ -253,10 +265,150 @@ impl OmatexApp {
         }
     }
 
+    /// The GPG signing options; returns whether a setting changed.
+    fn signing_ui(
+        ui: &mut egui::Ui,
+        s: &mut Settings,
+        c: &Colors,
+        keys: &Option<Result<Vec<crate::git::GpgKey>, String>>,
+        git_key: &Option<String>,
+        refresh: &mut bool,
+    ) -> bool {
+        let mut changed = false;
+        let r = ui
+            .checkbox(&mut s.sign_commits, "Sign commits and tags with GPG")
+            .on_hover_text(
+                "Every version (and tag) is signed with your GPG key. GPG asks for the key's \
+                 passphrase when it needs it.",
+            );
+        if r.changed() {
+            changed = true;
+            // Turning it on with no key chosen: take git's key, or the only one.
+            if s.sign_commits
+                && s.signing_key.is_empty()
+                && git_key.is_none()
+                && let Some(Ok(k)) = keys
+                && let Some(first) = k.first()
+            {
+                s.signing_key = first.fingerprint.clone();
+            }
+        }
+        ui.add_enabled_ui(s.sign_commits, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Key");
+                let label_of = |key: &str| -> String {
+                    if key.is_empty() {
+                        return match git_key {
+                            Some(g) => format!("git's user.signingkey ({g})"),
+                            None => "git's user.signingkey (not set)".into(),
+                        };
+                    }
+                    match keys {
+                        Some(Ok(list)) => list
+                            .iter()
+                            .find(|k| k.fingerprint == key)
+                            .map(|k| k.label())
+                            .unwrap_or_else(|| format!("{key} (not found)")),
+                        _ => key.to_string(),
+                    }
+                };
+                egui::ComboBox::from_id_salt("signing-key")
+                    .width(330.0)
+                    .selected_text(label_of(&s.signing_key))
+                    .show_ui(ui, |ui| {
+                        changed |= ui
+                            .selectable_value(&mut s.signing_key, String::new(), label_of(""))
+                            .changed();
+                        if let Some(Ok(list)) = keys {
+                            for k in list {
+                                changed |= ui
+                                    .selectable_value(
+                                        &mut s.signing_key,
+                                        k.fingerprint.clone(),
+                                        k.label(),
+                                    )
+                                    .changed();
+                            }
+                        }
+                    });
+                if ui
+                    .small_button("⟳")
+                    .on_hover_text("Look for keys again")
+                    .clicked()
+                {
+                    *refresh = true;
+                }
+            });
+            match keys {
+                None => {
+                    ui.label(RichText::new("Looking for GPG keys…").small().color(c.dim));
+                }
+                Some(Err(e)) => {
+                    ui.label(
+                        RichText::new(format!("Could not list GPG keys: {e}"))
+                            .small()
+                            .color(c.error),
+                    );
+                }
+                Some(Ok(list)) if list.is_empty() => {
+                    ui.label(
+                        RichText::new(
+                            "No GPG secret keys found. Make one in a terminal with: \
+                             gpg --full-generate-key",
+                        )
+                        .small()
+                        .color(c.warning),
+                    );
+                }
+                Some(Ok(_)) => {}
+            }
+            if s.sign_commits && s.signing_key.is_empty() && git_key.is_none() {
+                ui.label(
+                    RichText::new("Pick a key: git has no user.signingkey set.")
+                        .small()
+                        .color(c.warning),
+                );
+            }
+        });
+        changed
+    }
+
+    /// Load the GPG keys for Settings in the background, once per opening
+    /// (or after the refresh button).
+    fn poll_gpg_keys(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.gpg_keys_rx {
+            match rx.try_recv() {
+                Ok((keys, git_key)) => {
+                    self.gpg_keys = Some(keys);
+                    self.git_signing_key = git_key;
+                    self.gpg_keys_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(_) => self.gpg_keys_rx = None,
+            }
+        } else if self.gpg_keys.is_none() {
+            let (tx, rx) = channel();
+            std::thread::spawn(move || {
+                let _ = tx.send((
+                    crate::git::secret_keys(None),
+                    crate::git::configured_signing_key(),
+                ));
+            });
+            self.gpg_keys_rx = Some(rx);
+        }
+    }
+
     fn settings_ui(&mut self, ctx: &egui::Context) {
         if !self.show_settings {
+            // Look the keys up again next time Settings opens.
+            if self.gpg_keys_rx.is_none() {
+                self.gpg_keys = None;
+            }
             return;
         }
+        self.poll_gpg_keys(ctx);
         let mut open = true;
         let mut changed = false;
         let c = self.colors.clone();
@@ -292,6 +444,18 @@ impl OmatexApp {
                         .small()
                         .color(c.dim),
                 );
+                let mut refresh = false;
+                changed |= Self::signing_ui(
+                    ui,
+                    s,
+                    &c,
+                    &self.gpg_keys,
+                    &self.git_signing_key,
+                    &mut refresh,
+                );
+                if refresh {
+                    self.gpg_keys = None;
+                }
                 ui.add_space(8.0);
                 ui.label(RichText::new("Compiling").strong().color(c.accent));
                 changed |= ui
@@ -333,6 +497,39 @@ impl OmatexApp {
                     .checkbox(&mut s.relative_number, "Relative line numbers")
                     .changed();
                 changed |= ui.checkbox(&mut s.wrap, "Wrap long lines").changed();
+                changed |= ui
+                    .checkbox(
+                        &mut s.restore_position,
+                        "Return to where you left off when opening a project",
+                    )
+                    .on_hover_text("Opens the file you had open, with the cursor where it was.")
+                    .changed();
+                ui.add_enabled_ui(s.restore_position, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label("unless it was last open");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut s.restore_position_days)
+                                    .range(1..=3650)
+                                    .speed(1.0)
+                                    .suffix(" days"),
+                            )
+                            .changed();
+                        ui.label("ago or more");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(18.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "That is {}.",
+                                crate::util::days_in_words(s.restore_position_days)
+                            ))
+                            .small()
+                            .color(c.dim),
+                        );
+                    });
+                });
                 changed |= ui
                     .checkbox(
                         &mut s.show_word_count,
@@ -444,6 +641,7 @@ impl OmatexApp {
                 );
             });
         if changed {
+            crate::git::set_signing(self.settings.signing());
             if let Err(e) = self.settings.save() {
                 self.toasts.error(format!("Could not save settings: {e}"));
             }

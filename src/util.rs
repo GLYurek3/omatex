@@ -181,8 +181,55 @@ pub fn looks_textual(bytes: &[u8]) -> bool {
     !bytes.iter().take(8192).any(|b| *b == 0) && std::str::from_utf8(bytes).is_ok()
 }
 
+/// A number of days in words: "5 days", "3 weeks", "about 3 months",
+/// "about 1.5 years".
+pub fn days_in_words(days: u32) -> String {
+    let plural = |n: f64, one: &str| {
+        let n_s = if n.fract() == 0.0 {
+            format!("{n:.0}")
+        } else {
+            format!("{n:.1}")
+        };
+        if n == 1.0 {
+            format!("{n_s} {one}")
+        } else {
+            format!("{n_s} {one}s")
+        }
+    };
+    let d = f64::from(days);
+    if days < 14 {
+        plural(d, "day")
+    } else if days < 60 {
+        if days % 7 == 0 {
+            plural(d / 7.0, "week")
+        } else {
+            format!("about {}", plural((d / 7.0).round(), "week"))
+        }
+    } else if days < 365 {
+        format!("about {}", plural((d / 30.44).round(), "month"))
+    } else {
+        format!("about {}", plural((d / 365.25 * 2.0).round() / 2.0, "year"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn days_in_words_reads_naturally() {
+        use super::days_in_words as w;
+        assert_eq!(w(1), "1 day");
+        assert_eq!(w(10), "10 days");
+        assert_eq!(w(14), "2 weeks");
+        assert_eq!(w(30), "about 4 weeks");
+        assert_eq!(w(60), "about 2 months");
+        assert_eq!(w(90), "about 3 months");
+        assert_eq!(w(180), "about 6 months");
+        assert_eq!(w(365), "about 1 year");
+        assert_eq!(w(548), "about 1.5 years");
+        assert_eq!(w(3650), "about 10 years");
+    }
+
     use super::*;
 
     #[test]

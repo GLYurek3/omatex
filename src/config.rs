@@ -159,6 +159,18 @@ pub struct Settings {
     pub spell_check: bool,
     /// Hunspell dictionary code, e.g. `en_US`.
     pub spell_dict: String,
+    /// Sign commits and tags with GPG.
+    pub sign_commits: bool,
+    /// The GPG key to sign with; empty uses git's `user.signingkey`.
+    pub signing_key: String,
+    /// Opening a project returns to the file and cursor position it was
+    /// left at...
+    pub restore_position: bool,
+    /// ...unless it was last open this many days ago or more.
+    pub restore_position_days: u32,
+    /// Chosen tag colors: a theme color name (`blue`, `accent`, ...) or
+    /// `#rrggbb`. Tags not listed get an automatic color.
+    pub tag_colors: std::collections::BTreeMap<String, String>,
 }
 
 impl Default for Settings {
@@ -182,11 +194,25 @@ impl Default for Settings {
             layout: Layout::Split,
             spell_check: true,
             spell_dict: "en_US".to_string(),
+            sign_commits: false,
+            signing_key: String::new(),
+            restore_position: true,
+            restore_position_days: 90,
+            tag_colors: Default::default(),
         }
     }
 }
 
 impl Settings {
+    /// How git commits and tags are signed.
+    pub fn signing(&self) -> crate::git::Signing {
+        crate::git::Signing {
+            enabled: self.sign_commits,
+            key: self.signing_key.trim().to_string(),
+            gnupg_home: None,
+        }
+    }
+
     pub fn load() -> Self {
         std::fs::read_to_string(config_file())
             .ok()
@@ -243,5 +269,24 @@ mod layout_tests {
         let mut names: Vec<_> = Layout::ALL.iter().map(|l| l.short()).collect();
         names.dedup();
         assert_eq!(names.len(), 4);
+    }
+}
+
+#[cfg(test)]
+mod tag_color_tests {
+    use super::*;
+
+    #[test]
+    fn tag_colors_are_saved_and_old_configs_have_none() {
+        let mut s = Settings::default();
+        s.tag_colors.insert("thesis".into(), "#eb9b8b".into());
+        s.tag_colors.insert("two words".into(), "blue".into());
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.tag_colors, s.tag_colors, "{text}");
+        // Other settings survive next to the table.
+        assert_eq!(back.spell_dict, s.spell_dict);
+        let old: Settings = toml::from_str("autocommit = true\n").unwrap();
+        assert!(old.tag_colors.is_empty());
     }
 }

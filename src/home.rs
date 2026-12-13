@@ -131,8 +131,58 @@ impl HomeState {
     }
 }
 
-/// A stable accent-derived color per tag name.
-fn tag_color(c: &Colors, tag: &str) -> Color32 {
+/// Theme colors a tag can have; they follow the Omarchy theme.
+const THEME_TAG_COLORS: [(&str, &str); 8] = [
+    ("accent", "Accent"),
+    ("red", "Red"),
+    ("orange", "Orange"),
+    ("yellow", "Yellow"),
+    ("green", "Green"),
+    ("cyan", "Cyan"),
+    ("blue", "Blue"),
+    ("magenta", "Magenta"),
+];
+
+/// A theme color by name, or a `#rrggbb` color.
+fn named_color(c: &Colors, name: &str) -> Option<Color32> {
+    Some(match name {
+        "accent" => c.accent,
+        "red" => c.error,
+        "orange" => c.syn_special,
+        "yellow" => c.warning,
+        "green" => c.success,
+        "cyan" => c.syn_brace,
+        "blue" => c.syn_section,
+        "magenta" => c.syn_command,
+        _ => return parse_hex(name),
+    })
+}
+
+fn parse_hex(s: &str) -> Option<Color32> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some(Color32::from_rgb((v >> 16) as u8, (v >> 8) as u8, v as u8))
+}
+
+fn to_hex(c: Color32) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+/// The tag's chosen color, or an automatic one.
+fn tag_color(c: &Colors, chosen: &TagColors, tag: &str) -> Color32 {
+    if let Some(col) = chosen.get(tag).and_then(|n| named_color(c, n)) {
+        return col;
+    }
+    auto_tag_color(c, tag)
+}
+
+type TagColors = std::collections::BTreeMap<String, String>;
+
+/// A stable theme color per tag name.
+fn auto_tag_color(c: &Colors, tag: &str) -> Color32 {
     let palette = [
         c.accent,
         c.syn_command,
@@ -148,13 +198,99 @@ fn tag_color(c: &Colors, tag: &str) -> Color32 {
     palette[(h as usize) % palette.len()]
 }
 
-fn tag_chip(ui: &mut egui::Ui, c: &Colors, tag: &str) -> egui::Response {
-    let col = tag_color(c, tag);
-    let b = egui::Button::new(RichText::new(tag).small().color(col))
+/// A tag as a colored chip; `label` is the text shown (the tag, maybe with
+/// an extra mark).
+fn tag_chip(
+    ui: &mut egui::Ui,
+    c: &Colors,
+    chosen: &TagColors,
+    tag: &str,
+    label: &str,
+) -> egui::Response {
+    let col = tag_color(c, chosen, tag);
+    let b = egui::Button::new(RichText::new(label).small().color(col))
         .fill(mix(c.bg, col, 0.12))
         .stroke(egui::Stroke::new(1.0, mix(c.bg, col, 0.5)))
         .corner_radius(8.0);
     ui.add(b)
+}
+
+/// A square quick-action button showing an icon, explained on hover.
+fn icon_button(
+    ui: &mut egui::Ui,
+    c: &Colors,
+    icon: &str,
+    tip: &str,
+    danger: bool,
+) -> egui::Response {
+    let b = egui::Button::new(RichText::new(icon).size(16.0).color(if danger {
+        c.error
+    } else {
+        c.fg
+    }))
+    .min_size(egui::vec2(30.0, 24.0));
+    let r = ui.add(b).on_hover_text(tip);
+    if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    r
+}
+
+/// The right-click menu for a tag's color. It stays open while you pick,
+/// until you click elsewhere or press Escape.
+fn color_menu_popup(r: &egui::Response) -> egui::Popup<'_> {
+    egui::Popup::context_menu(r).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+/// The menu for choosing a tag's color. Returns true when it changed.
+fn tag_color_menu(ui: &mut egui::Ui, c: &Colors, chosen: &mut TagColors, tag: &str) -> bool {
+    let mut changed = false;
+    let current = tag_color(c, chosen, tag);
+    let picked = chosen.get(tag).cloned();
+    ui.label(RichText::new(format!("Color of \u{201c}{tag}\u{201d}")).strong());
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (key, name) in THEME_TAG_COLORS {
+            let col = named_color(c, key).unwrap_or(c.accent);
+            let on = picked.as_deref() == Some(key);
+            let b = egui::Button::new("")
+                .fill(col)
+                .stroke(if on {
+                    egui::Stroke::new(2.5, c.bright)
+                } else {
+                    egui::Stroke::new(1.0, mix(c.bg, col, 0.5))
+                })
+                .min_size(egui::vec2(22.0, 22.0))
+                .corner_radius(11.0);
+            if ui
+                .add(b)
+                .on_hover_text(format!("{name} (follows the theme)"))
+                .clicked()
+            {
+                chosen.insert(tag.to_string(), key.to_string());
+                changed = true;
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ui.label(RichText::new("Custom").small().color(c.dim));
+    let mut col = current;
+    if egui::color_picker::color_picker_color32(ui, &mut col, egui::color_picker::Alpha::Opaque)
+        && col != current
+    {
+        chosen.insert(tag.to_string(), to_hex(col));
+        changed = true;
+    }
+    ui.add_space(4.0);
+    if ui
+        .add_enabled(picked.is_some(), egui::Button::new("Automatic color"))
+        .on_hover_text("Go back to the color picked from the tag's name")
+        .clicked()
+    {
+        chosen.remove(tag);
+        changed = true;
+    }
+    changed
 }
 
 /// Ask for a `.zip` (portal file chooser, zenity as a fallback).
@@ -508,7 +644,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                 .show(ui, |ui| {
                     for (t, n) in tags {
                         let sel = st.filter == Filter::Tag(t.clone());
-                        let col = tag_color(&c, &t);
+                        let col = tag_color(&c, &sh.settings.tag_colors, &t);
                         let b = egui::Button::new(
                             RichText::new(format!("●  {t}  ·  {n}")).color(if sel {
                                 c.on_accent
@@ -519,10 +655,18 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                         .fill(if sel { col } else { Color32::TRANSPARENT })
                         .stroke(egui::Stroke::NONE)
                         .min_size(egui::vec2(ui.available_width(), 24.0));
-                        if ui.add(b).clicked() {
+                        let r = ui
+                            .add(b)
+                            .on_hover_text("Show projects with this tag. Right-click to change its color.");
+                        if r.clicked() {
                             st.filter = Filter::Tag(t.clone());
                             st.selected = 0;
                         }
+                        color_menu_popup(&r).show(|ui| {
+                            if tag_color_menu(ui, &c, &mut sh.settings.tag_colors, &t) {
+                                sh.settings_changed = true;
+                            }
+                        });
                     }
                 });
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -671,7 +815,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
 
             // Header and rows share the same column geometry.
             let cols = |left: f32, width: f32| -> [Rect; 4] {
-                let (actions, date) = (290.0_f32, 140.0_f32);
+                let (actions, date) = (215.0_f32, 140.0_f32);
                 let rest = (width - actions - date).max(220.0);
                 let (name, tags) = (rest * 0.55, rest * 0.45);
                 let xs = [
@@ -813,15 +957,24 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                                 open = Some(p.id.clone());
                             }
                         });
+                        // A right-click on a tag opens its color menu, not the row's.
+                        let mut chip_menu = false;
                         cell(ui, rr, cs[1], 10.0, &mut |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for t in &p.meta.tags {
-                                if tag_chip(ui, &c, t)
-                                    .on_hover_text("Show projects with this tag")
-                                    .clicked()
-                                {
+                                let chip = tag_chip(ui, &c, &sh.settings.tag_colors, t, t)
+                                    .on_hover_text(
+                                        "Show projects with this tag. Right-click to change its color.",
+                                    );
+                                if chip.clicked() {
                                     st.filter = Filter::Tag(t.clone());
                                 }
+                                chip_menu |= chip.secondary_clicked();
+                                color_menu_popup(&chip).show(|ui| {
+                                    if tag_color_menu(ui, &c, &mut sh.settings.tag_colors, t) {
+                                        sh.settings_changed = true;
+                                    }
+                                });
                             }
                             if !p.meta.trashed
                                 && ui
@@ -847,47 +1000,37 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                         cell(ui, rr, cs[3], 6.0, &mut |ui| {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             if p.meta.trashed {
-                                if ui.small_button("↺ Restore").clicked() {
+                                if icon_button(ui, &c, "↺", "Restore from the trash", false).clicked() {
                                     let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = false);
                                     changed = true;
                                 }
-                                if ui.small_button("Delete forever").clicked() {
+                                if icon_button(ui, &c, "✖", "Delete forever…", true).clicked() {
                                     st.modal = Some(Modal::DeleteForever {
                                         id: p.id.clone(),
                                         name: p.meta.name.clone(),
                                     });
                                 }
                             } else {
-                                if ui
-                                    .small_button("Copy")
-                                    .on_hover_text("Make a copy")
-                                    .clicked()
-                                {
+                                if icon_button(ui, &c, "🗐", "Make a copy…", false).clicked() {
                                     st.modal = Some(Modal::Copy {
                                         id: p.id.clone(),
                                         name: format!("Copy of {}", p.meta.name),
                                     });
                                 }
-                                if ui
-                                    .small_button("Zip")
-                                    .on_hover_text("Download source (.zip) to ~/Downloads")
+                                if icon_button(ui, &c, "📦", "Download the source as a .zip (to ~/Downloads)", false)
                                     .clicked()
                                 {
                                     export_zip(p, sh);
                                 }
-                                if ui
-                                    .small_button("PDF")
-                                    .on_hover_text("Download PDF to ~/Downloads")
-                                    .clicked()
-                                {
+                                if icon_button(ui, &c, "📄", "Download the PDF (to ~/Downloads)", false).clicked() {
                                     export_pdf(p, sh);
                                 }
-                                let (label, tip) = if p.meta.archived {
-                                    ("Unarchive", "Move back to your projects")
+                                let (icon, tip) = if p.meta.archived {
+                                    ("📤", "Unarchive: move back to All Projects")
                                 } else {
-                                    ("Archive", "Hide from All Projects")
+                                    ("📥", "Archive: hide from All Projects")
                                 };
-                                if ui.small_button(label).on_hover_text(tip).clicked() {
+                                if icon_button(ui, &c, icon, tip, false).clicked() {
                                     let v = !p.meta.archived;
                                     let _ = mutate(sh.store, &p.id, |p| p.meta.archived = v);
                                     sh.toasts.info(if v {
@@ -897,11 +1040,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                                     });
                                     changed = true;
                                 }
-                                if ui
-                                    .small_button("🗑")
-                                    .on_hover_text("Move to trash")
-                                    .clicked()
-                                {
+                                if icon_button(ui, &c, "🗑", "Move to the trash", false).clicked() {
                                     let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = true);
                                     sh.toasts
                                         .info(format!("Moved \"{}\" to the trash", p.meta.name));
@@ -915,92 +1054,94 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                         if row.double_clicked() && !p.meta.trashed {
                             open = Some(p.id.clone());
                         }
-                        row.container_context_menu(|ui| {
-                            if !p.meta.trashed {
-                                if ui.button("Open").clicked() {
-                                    open = Some(p.id.clone());
-                                    ui.close();
-                                }
-                                let pin_label = if p.meta.pinned { "Unpin" } else { "Pin to top" };
-                                if ui.button(pin_label).clicked() {
-                                    pin_req = Some(p.clone());
-                                    ui.close();
-                                }
-                                if ui.button("Rename…").clicked() {
-                                    st.modal = Some(Modal::Rename {
-                                        id: p.id.clone(),
-                                        name: p.meta.name.clone(),
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("Tags…").clicked() {
-                                    st.modal = Some(Modal::Tags {
-                                        id: p.id.clone(),
-                                        tags: p.meta.tags.clone(),
-                                        input: String::new(),
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("Make a copy…").clicked() {
-                                    st.modal = Some(Modal::Copy {
-                                        id: p.id.clone(),
-                                        name: format!("Copy of {}", p.meta.name),
-                                    });
-                                    ui.close();
-                                }
-                                if ui.button("Save as template…").clicked() {
-                                    st.modal = Some(Modal::SaveTemplate {
-                                        id: p.id.clone(),
-                                        name: p.meta.name.clone(),
-                                        desc: String::new(),
-                                    });
-                                    ui.close();
-                                }
-                                ui.separator();
-                                if ui.button("Download source (.zip)").clicked() {
-                                    export_zip(p, sh);
-                                    ui.close();
-                                }
-                                if ui.button("Download PDF").clicked() {
-                                    export_pdf(p, sh);
-                                    ui.close();
-                                }
-                                if ui.button("Open folder").clicked() {
-                                    util::open_external(&p.files_dir());
-                                    ui.close();
-                                }
-                                ui.separator();
-                                let arch = if p.meta.archived {
-                                    "Unarchive"
+                        if !chip_menu {
+                            row.container_context_menu(|ui| {
+                                if !p.meta.trashed {
+                                    if ui.button("Open").clicked() {
+                                        open = Some(p.id.clone());
+                                        ui.close();
+                                    }
+                                    let pin_label = if p.meta.pinned { "Unpin" } else { "Pin to top" };
+                                    if ui.button(pin_label).clicked() {
+                                        pin_req = Some(p.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Rename…").clicked() {
+                                        st.modal = Some(Modal::Rename {
+                                            id: p.id.clone(),
+                                            name: p.meta.name.clone(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("Tags…").clicked() {
+                                        st.modal = Some(Modal::Tags {
+                                            id: p.id.clone(),
+                                            tags: p.meta.tags.clone(),
+                                            input: String::new(),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("Make a copy…").clicked() {
+                                        st.modal = Some(Modal::Copy {
+                                            id: p.id.clone(),
+                                            name: format!("Copy of {}", p.meta.name),
+                                        });
+                                        ui.close();
+                                    }
+                                    if ui.button("Save as template…").clicked() {
+                                        st.modal = Some(Modal::SaveTemplate {
+                                            id: p.id.clone(),
+                                            name: p.meta.name.clone(),
+                                            desc: String::new(),
+                                        });
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Download source (.zip)").clicked() {
+                                        export_zip(p, sh);
+                                        ui.close();
+                                    }
+                                    if ui.button("Download PDF").clicked() {
+                                        export_pdf(p, sh);
+                                        ui.close();
+                                    }
+                                    if ui.button("Open folder").clicked() {
+                                        util::open_external(&p.files_dir());
+                                        ui.close();
+                                    }
+                                    ui.separator();
+                                    let arch = if p.meta.archived {
+                                        "Unarchive"
+                                    } else {
+                                        "Archive"
+                                    };
+                                    if ui.button(arch).clicked() {
+                                        let v = !p.meta.archived;
+                                        let _ = mutate(sh.store, &p.id, |p| p.meta.archived = v);
+                                        changed = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Move to trash").clicked() {
+                                        let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = true);
+                                        changed = true;
+                                        ui.close();
+                                    }
                                 } else {
-                                    "Archive"
-                                };
-                                if ui.button(arch).clicked() {
-                                    let v = !p.meta.archived;
-                                    let _ = mutate(sh.store, &p.id, |p| p.meta.archived = v);
-                                    changed = true;
-                                    ui.close();
+                                    if ui.button("Restore").clicked() {
+                                        let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = false);
+                                        changed = true;
+                                        ui.close();
+                                    }
+                                    if ui.button("Delete forever…").clicked() {
+                                        st.modal = Some(Modal::DeleteForever {
+                                            id: p.id.clone(),
+                                            name: p.meta.name.clone(),
+                                        });
+                                        ui.close();
+                                    }
                                 }
-                                if ui.button("Move to trash").clicked() {
-                                    let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = true);
-                                    changed = true;
-                                    ui.close();
-                                }
-                            } else {
-                                if ui.button("Restore").clicked() {
-                                    let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = false);
-                                    changed = true;
-                                    ui.close();
-                                }
-                                if ui.button("Delete forever…").clicked() {
-                                    st.modal = Some(Modal::DeleteForever {
-                                        id: p.id.clone(),
-                                        name: p.meta.name.clone(),
-                                    });
-                                    ui.close();
-                                }
-                            }
-                        });
+                            });
+                        }
                         if selected && !row.rect.is_negative() {
                             // Keep the keyboard selection visible.
                             if ui.input(|i| {
@@ -1215,7 +1356,7 @@ fn modals(st: &mut HomeState, ctx: &egui::Context, sh: &mut Shared, c: &Colors) 
                 ui.horizontal_wrapped(|ui| {
                     let mut remove = None;
                     for (i, t) in tags.iter().enumerate() {
-                        if tag_chip(ui, c, &format!("{t}  ✖")).on_hover_text("Remove").clicked() {
+                        if tag_chip(ui, c, &sh.settings.tag_colors, t, &format!("{t}  ✖")).on_hover_text("Remove").clicked() {
                             remove = Some(i);
                         }
                     }
@@ -1246,7 +1387,7 @@ fn modals(st: &mut HomeState, ctx: &egui::Context, sh: &mut Shared, c: &Colors) 
                     ui.label(RichText::new("Existing tags").small().color(c.dim));
                     ui.horizontal_wrapped(|ui| {
                         for t in existing {
-                            if tag_chip(ui, c, &t).clicked() {
+                            if tag_chip(ui, c, &sh.settings.tag_colors, &t, &t).clicked() {
                                 tags.push(t);
                             }
                         }
@@ -1632,5 +1773,39 @@ mod import_ui_tests {
                 .iter()
                 .any(|t| t.contains("Only .zip files"))
         );
+    }
+}
+
+#[cfg(test)]
+mod tag_color_tests {
+    use super::*;
+
+    fn colors() -> Colors {
+        Colors::from_palette(&crate::theme::Palette::fallback())
+    }
+
+    #[test]
+    fn chosen_tag_colors_win_over_automatic_ones() {
+        let c = colors();
+        let mut chosen = TagColors::new();
+        let auto = tag_color(&c, &chosen, "thesis");
+        assert_eq!(auto, auto_tag_color(&c, "thesis"));
+        chosen.insert("thesis".into(), "#ff8000".into());
+        assert_eq!(
+            tag_color(&c, &chosen, "thesis"),
+            Color32::from_rgb(255, 128, 0)
+        );
+        chosen.insert("thesis".into(), "blue".into());
+        assert_eq!(tag_color(&c, &chosen, "thesis"), c.syn_section);
+        // Every theme name resolves; a bad value falls back to automatic.
+        for (k, _) in THEME_TAG_COLORS {
+            assert!(named_color(&c, k).is_some(), "{k}");
+        }
+        for bad in ["#12345", "#gggggg", "purple", "", "123456"] {
+            chosen.insert("thesis".into(), bad.into());
+            assert_eq!(tag_color(&c, &chosen, "thesis"), auto, "{bad}");
+        }
+        assert_eq!(to_hex(Color32::from_rgb(1, 171, 255)), "#01abff");
+        assert_eq!(parse_hex("#01ABff"), Some(Color32::from_rgb(1, 171, 255)));
     }
 }

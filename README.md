@@ -40,6 +40,7 @@ omatex --list          print all projects
 
 | | |
 |---|---|
+| Where you left off | Opening a project returns to the file you had open, with the cursor where it was, and every other file you had opened keeps its own position. This stops once the project was last open 90 days ago or more (about 3 months); change the limit, or turn it off, under **Return to where you left off** in Settings. |
 | Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or the **Recompile** button. The ▾ menu has a clean rebuild, stop, and the main-document setting. |
 | Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project, through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
@@ -51,7 +52,8 @@ omatex --list          print all projects
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
 | Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ▾ menu. Settings can also format on every save. See [Formatter](#formatter). |
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
-| History | **History** lists every version by day. Select one to see its diff, then **Restore** it or **Download** it as a zip. A restore never loses anything: the current state is committed first. |
+| History | **History** lists every version by day, with its branches and tags. Select one to see its diff and whether it is signed, then **Restore** it, **Download** it as a zip, **Tag** it or **Branch from here**. A restore never loses anything: the current state is committed first. |
+| Branches and tags | The **🔀 branch** button in History opens **Branches & tags**; see [Branches, tags and signing](#branches-tags-and-signing). |
 | Download | Project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
 
 Everything is saved automatically (700 ms after the last edit) and committed when you leave a project or close the window.
@@ -62,7 +64,8 @@ The editor uses its own Vim engine. It supports:
 
 - **Modes:** normal, insert, replace, visual, visual-line, visual-block (`Ctrl-v`, see [Block selection](#block-selection-ctrl-v)) and command-line, with counts, registers (`"a`–`"z`, `"0`, `"+`, `"_`) and the `.` repeat.
 - **Motions:** `h j k l`, `w W b B e E ge`, `0 ^ $`, `gg G`, `f F t T ; ,`, `%`, `{ }`, `H M L`, `gj gk`, `/ ? n N * #`, and marks (`m`, `'`, `` ` ``).
-- **Operators:** `d c y > < = g~ gu gU`, combined with any motion or text object. `=` re-indents (`==`, `gg=G`, or `=` in visual mode).
+- **Operators:** `d c y > < = g~ gu gU gc`, combined with any motion or text object. `=` re-indents (`==`, `gg=G`, or `=` in visual mode).
+- **Comments:** `gcc` comments or uncomments the line (`3gcc` for three lines), and `gc` does the same for a selection in any visual mode or with a motion (`gcip`, `gcae`). Like vim-commentary, if every non-blank line is already a comment the lines are uncommented; otherwise they are all commented, with `% ` at the smallest indent. Blank lines are left alone. Other files use their own marker (`#` in Python or shell scripts, `//` in C or Rust, `--` in Lua).
 - **Text objects:** `iw aw iW aW`, quotes, brackets (`ib ab iB aB i[ a[`…), and two for LaTeX: `i$ a$` (inline math) and `ie ae` (the enclosing `\begin…\end` environment).
   - Bracket objects also reach forward on the current line, so `ci{` on `\section{Old}` changes the title.
 - **Editing commands:** `x X s S D C Y r R ~ J gJ p P u Ctrl-r . i I a A o O v V Ctrl-v gv`.
@@ -101,6 +104,18 @@ The editor uses its own Vim engine. It supports:
 | `p` | On a block: replace it with the register. A piece of a line goes on every line of the block. |
 
 Each block change is a single undo step.
+
+## Branches, tags and signing
+
+The button with the current branch's name at the top of History opens **Branches & tags**.
+
+- **Branches** are separate lines of versions, for example a shorter draft next to the full paper.
+  - **New branch** starts one from the current version. **Branch from here** in History starts one from an older version.
+  - **Switch** opens another branch. Your work is saved and committed first, so nothing is lost, and the open files reload.
+  - **Merge** brings another branch's changes into the current one. If both branches changed the same lines, the merge is undone and nothing changes; OmaTeX names the files so you can copy the changes over by hand.
+  - **Rename** and **Delete**. If a branch has versions that no other branch has, you are asked again before they are lost.
+- **Tags** name a version, such as `submitted` or `v1.0`, with an optional message. Make one with **New tag** or **Tag this version** in History. **Show** selects the tagged version in History.
+- **Signing**: turn on **Sign commits and tags with GPG** in Settings, then pick a key, or leave the key on git's `user.signingkey`. Every commit is then signed, including automatic ones, as are tags. History shows each version's signature. GPG may ask for your passphrase (through pinentry) when its cache runs out. If signing fails, the commit is not made and you see why.
 
 ## Completion and brackets
 
@@ -180,6 +195,22 @@ The indent width is the editor's (Settings, or `:set sw=4`). `:set noet` indents
 
 Pinned projects stay at the top of the list, above a line, in whichever order you sort by. Pin one with the 📌 beside its name (it shows when you point at the row), **Pin to top** in its right-click menu, or `p`. Click the pin again to unpin. Pinning doesn't change a project's "last modified" date.
 
+## Quick actions and tag colors
+
+Each project row ends with icon buttons. Point at one to see what it does:
+
+| Icon | Does |
+|---|---|
+| 🗐 | Make a copy |
+| 📦 | Download the source as a `.zip` to `~/Downloads` |
+| 📄 | Download the PDF to `~/Downloads` |
+| 📥 / 📤 | Archive (hide from All Projects) / unarchive |
+| 🗑 | Move to the trash |
+
+In the trash, ↺ restores a project and ✖ deletes it forever, after asking.
+
+Right-click a tag, in the sidebar or on a project, to pick its color. The eight theme colors follow your Omarchy theme. **Custom** picks any color, and **Automatic color** goes back to the color chosen from the tag's name. Colors are saved in `config.toml`.
+
 ## Importing a zip
 
 **Import .zip** (or `i`, or dropping `.zip` files on the home screen) makes a new project from each archive, named after the zip file, with a fresh history.
@@ -193,6 +224,7 @@ Pinned projects stay at the top of the list, above a line, in whichever order yo
 
 ```
 ~/.local/share/omatex/projects/<id>/project.toml   name, tags, archived/trashed, engine, main file
+~/.local/share/omatex/projects/<id>/positions.toml the open file and cursor positions from last time
 ~/.local/share/omatex/projects/<id>/files/         your sources: a normal git repository
 ~/.local/share/omatex/projects/<id>/build/         latexmk output (PDF, logs, SyncTeX)
 ~/.local/share/omatex/templates/<id>/              your templates

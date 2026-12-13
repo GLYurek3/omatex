@@ -206,6 +206,8 @@ enum Op {
     Lower,
     Upper,
     Toggle,
+    /// `gc`: comment or uncomment lines.
+    Comment,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -357,6 +359,9 @@ pub struct Vim {
     pub hlsearch: bool,
     /// The open file is TeX source, so `=` and `:Format` may format it.
     pub can_format: bool,
+    /// What starts a line comment in the open file (`%` in TeX), for `gc`;
+    /// `None` when the file type has no line comments.
+    pub comment: Option<String>,
     pub cmdline: String,
     cmd_kind: CmdKind,
     cmd_from_visual: bool,
@@ -902,6 +907,7 @@ fn parse(keys: &[Key], visual: bool, block: bool) -> Parse {
             Some(Key::Char('~')) => (Some(Op::Toggle), 2),
             Some(Key::Char('u')) => (Some(Op::Lower), 2),
             Some(Key::Char('U')) => (Some(Op::Upper), 2),
+            Some(Key::Char('c')) => (Some(Op::Comment), 2),
             _ => (None, 0),
         },
         _ => (None, 0),
@@ -926,17 +932,22 @@ fn parse(keys: &[Key], visual: bool, block: bool) -> Parse {
             (Op::Delete, Some('d')) | (Op::Change, Some('c')) | (Op::Yank, Some('y')) => true,
             (Op::Indent, Some('>')) | (Op::Dedent, Some('<')) | (Op::Reindent, Some('=')) => true,
             (Op::Toggle, Some('~')) | (Op::Lower, Some('u')) | (Op::Upper, Some('U')) => true,
-            (Op::Toggle | Op::Lower | Op::Upper, Some('g')) => match keys.get(j + 1) {
-                None => return Parse::Incomplete,
-                Some(Key::Char(c))
-                    if (op == Op::Toggle && *c == '~')
-                        || (op == Op::Lower && *c == 'u')
-                        || (op == Op::Upper && *c == 'U') =>
-                {
-                    true
+            // gcc (also gcgc) comments the line.
+            (Op::Comment, Some('c')) => true,
+            (Op::Toggle | Op::Lower | Op::Upper | Op::Comment, Some('g')) => {
+                match keys.get(j + 1) {
+                    None => return Parse::Incomplete,
+                    Some(Key::Char(c))
+                        if (op == Op::Toggle && *c == '~')
+                            || (op == Op::Lower && *c == 'u')
+                            || (op == Op::Upper && *c == 'U')
+                            || (op == Op::Comment && *c == 'c') =>
+                    {
+                        true
+                    }
+                    _ => false,
                 }
-                _ => false,
-            },
+            }
             _ => false,
         };
         if doubled {
@@ -1158,6 +1169,7 @@ impl Vim {
             search_re: None,
             hlsearch: true,
             can_format: true,
+            comment: Some("%".into()),
             cmdline: String::new(),
             cmd_kind: CmdKind::Ex,
             cmd_from_visual: false,
@@ -2178,7 +2190,7 @@ impl Vim {
     ) {
         let _ = clip;
         let n = count.unwrap_or(1);
-        if self.mode == Mode::VisualBlock && op != Op::Reindent {
+        if self.mode == Mode::VisualBlock && !matches!(op, Op::Reindent | Op::Comment) {
             match target {
                 Target::Selection => return self.operate_block(buf, op, false, n, reg),
                 Target::BlockToEol => return self.operate_block(buf, op, true, n, reg),
@@ -2201,7 +2213,7 @@ impl Vim {
                 }
             }
             Target::Selection | Target::BlockToEol if self.mode == Mode::VisualBlock => {
-                // `=` on a block: its lines.
+                // `=` and `gc` on a block: its lines.
                 let sel = self.selection().unwrap();
                 (Pos::new(sel.start.line, 0), Pos::new(sel.end.line, 0), true)
             }
@@ -2358,6 +2370,27 @@ impl Vim {
                 }
                 self.cursor = Pos::new(s.line, buf.first_non_blank(s.line));
             }
+            Op::Comment => {
+                // A charwise range that stops at the start of a line does
+                // not take that line.
+                let last = if !linewise && e.col == 0 && e.line > s.line {
+                    e.line - 1
+                } else {
+                    e.line
+                };
+                // From visual mode, work (and undo) from the top line.
+                self.cursor = if target == Target::Selection {
+                    Pos::new(s.line, buf.first_non_blank(s.line))
+                } else {
+                    start
+                };
+                self.toggle_comment(buf, s.line, last);
+                if target == Target::Selection {
+                    // From visual mode: the top of what was selected.
+                    self.cursor = Pos::new(s.line, buf.first_non_blank(s.line));
+                    self.want_col = self.cursor.col;
+                }
+            }
             Op::Lower | Op::Upper | Op::Toggle => {
                 buf.checkpoint(self.cursor);
                 let (s2, e2) = if linewise {
@@ -2381,6 +2414,60 @@ impl Vim {
                 self.cursor = s;
             }
         }
+    }
+
+    /// Comment lines `a..=b`, or uncomment them when every non-blank one is
+    /// already a comment (like vim-commentary). Blank lines are left alone;
+    /// the comment sign goes at the smallest indent so the lines stay lined up.
+    fn toggle_comment(&mut self, buf: &mut Buffer, a: usize, b: usize) {
+        let Some(marker) = self.comment.clone().filter(|m| !m.is_empty()) else {
+            self.set_message("This kind of file has no line comments", true);
+            return;
+        };
+        let b = b.min(buf.last_line());
+        let lines: Vec<usize> = (a..=b)
+            .filter(|&l| !buf.line_string(l).trim().is_empty())
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let mlen = marker.chars().count();
+        let indent_of =
+            |buf: &Buffer, l: usize| buf.line(l).iter().take_while(|c| c.is_whitespace()).count();
+        let uncomment = lines.iter().all(|&l| {
+            let t = buf.line_string(l);
+            t.trim_start().starts_with(marker.as_str())
+        });
+        buf.checkpoint(self.cursor);
+        let mut cur = self.cursor;
+        if uncomment {
+            for &l in &lines {
+                let at = indent_of(buf, l);
+                let mut n = mlen;
+                if buf.char_at(Pos::new(l, at + mlen)) == Some(' ') {
+                    n += 1;
+                }
+                buf.delete(Pos::new(l, at), Pos::new(l, at + n));
+                if cur.line == l && cur.col > at {
+                    cur.col = cur.col.saturating_sub(n).max(at);
+                }
+            }
+        } else {
+            let at = lines.iter().map(|&l| indent_of(buf, l)).min().unwrap_or(0);
+            let sign = format!("{marker} ");
+            for &l in &lines {
+                buf.insert(Pos::new(l, at), &sign);
+                if cur.line == l && cur.col >= at {
+                    cur.col += mlen + 1;
+                }
+            }
+        }
+        self.cursor = if (a..=b).contains(&cur.line) {
+            buf.clamp(cur, false)
+        } else {
+            Pos::new(a, buf.first_non_blank(a))
+        };
+        self.want_col = self.cursor.col;
     }
 
     /// Each line's part of the block: `(line, from, to)` with `to` exclusive
@@ -2506,7 +2593,7 @@ impl Vim {
                     }
                 }
             }
-            Op::Reindent => {}
+            Op::Reindent | Op::Comment => {}
         }
         self.cursor = buf.clamp(corner, false);
         self.want_col = self.cursor.col;
@@ -4868,6 +4955,90 @@ mod tests {
         assert_eq!(t.clip.as_deref(), Some("a\nc"));
         t.keys("G$p");
         assert_eq!(t.text(), "ab\ncd\nefa\n  c");
+    }
+
+    #[test]
+    fn gc_comments_and_uncomments() {
+        // gcc toggles the line; the cursor stays on its character.
+        let mut t = T::new("  \\section{A}\nText");
+        t.keys("wl");
+        assert_eq!(t.cur(), (0, 3));
+        t.keys("gcc");
+        assert_eq!(t.text(), "  % \\section{A}\nText");
+        assert_eq!(t.cur(), (0, 5));
+        t.keys("gcc");
+        assert_eq!(t.text(), "  \\section{A}\nText");
+        assert_eq!(t.cur(), (0, 3));
+        // gcgc works too, and a count takes that many lines.
+        t.keys("gcgc");
+        assert_eq!(t.text(), "  % \\section{A}\nText");
+        t.keys("u");
+        t.keys("2gcc");
+        assert_eq!(t.text(), "%   \\section{A}\n% Text");
+        // One undo step.
+        t.keys("u");
+        assert_eq!(t.text(), "  \\section{A}\nText");
+
+        // The sign goes at the smallest indent; blank lines are skipped.
+        let mut t = T::new("a\n\n  b\nc");
+        t.keys("gcG");
+        assert_eq!(t.text(), "% a\n\n%   b\n% c");
+        // All commented: uncomment ("%" with or without its space).
+        t.keys("gg");
+        t.keys("gc3j");
+        assert_eq!(t.text(), "a\n\n  b\nc");
+        let mut t = T::new("%a\n  % b");
+        t.keys("gcj");
+        assert_eq!(t.text(), "a\n  b");
+        // Mixed: everything gets commented, as in vim-commentary.
+        let mut t = T::new("% a\nb");
+        t.keys("gcj");
+        assert_eq!(t.text(), "% % a\n% b");
+        // An escaped \% is not a comment.
+        let mut t = T::new("\\% x");
+        t.keys("gcc");
+        assert_eq!(t.text(), "% \\% x");
+
+        // Visual gc: the selected lines, whatever the visual mode.
+        let mut t = T::new("one\ntwo\nthree");
+        t.keys("jVjgc");
+        assert_eq!(t.text(), "one\n% two\n% three");
+        assert_eq!(t.v.mode(), Mode::Normal);
+        assert_eq!(t.cur(), (1, 0));
+        t.keys("Gu");
+        assert_eq!(t.text(), "one\ntwo\nthree");
+        assert_eq!(t.cur(), (1, 0));
+        t.keys("<C-r>");
+        t.keys("ggvjgc");
+        assert_eq!(t.text(), "% one\n% % two\n% three");
+        t.keys("uu");
+        assert_eq!(t.text(), "one\ntwo\nthree");
+        t.keys("gg<C-v>jjgc");
+        assert_eq!(t.text(), "% one\n% two\n% three");
+        assert_eq!(t.v.mode(), Mode::Normal);
+        // Text objects and . repeat.
+        let mut t = T::new("\\begin{x}\nin\n\\end{x}\nnext\nlast");
+        t.keys("jgcae");
+        assert_eq!(t.text(), "% \\begin{x}\n% in\n% \\end{x}\nnext\nlast");
+        // . on a line with no environment does nothing; gcc repeats.
+        t.keys("3j.");
+        assert_eq!(t.text(), "% \\begin{x}\n% in\n% \\end{x}\nnext\nlast");
+        let mut t = T::new("a\nb\nc");
+        t.keys("gccj.j.");
+        assert_eq!(t.text(), "% a\n% b\n% c");
+        t.keys("k.");
+        assert_eq!(t.text(), "% a\nb\n% c");
+
+        // Other comment signs, and files without line comments.
+        let mut t = T::new("x = 1");
+        t.v.comment = Some("#".into());
+        t.keys("gcc");
+        assert_eq!(t.text(), "# x = 1");
+        let mut t = T::new("plain");
+        t.v.comment = None;
+        t.keys("gcc");
+        assert_eq!(t.text(), "plain");
+        assert!(t.v.message().is_some_and(|(_, err)| err));
     }
 
     #[test]
