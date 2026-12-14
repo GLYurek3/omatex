@@ -459,6 +459,14 @@ impl Workspace {
         self.vim.opts.complete = s.tab_complete;
         self.vim.opts.autocomplete = s.complete_while_typing;
         self.vim.opts.spell = s.spell_check;
+        let macros = if s.tab_macros {
+            s.macros.clone()
+        } else {
+            Vec::new()
+        };
+        if *self.vim.macros != macros {
+            self.vim.macros = std::rc::Rc::new(macros);
+        }
         self.pdf.set_tint(s.pdf_theme_colors.then_some(Tint {
             paper: c.bg,
             ink: c.fg,

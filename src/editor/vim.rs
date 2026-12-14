@@ -12,6 +12,7 @@ use super::buffer::{Buffer, Pos, wrap_starts};
 use super::complete::{self, Item, Kind as CompKind, ProjectIndex};
 use super::format::{FormatOptions, format_lines};
 use super::pairs;
+use super::snippet::{self, TabMacro};
 
 /// The completion menu shown in insert mode.
 #[derive(Clone, Debug)]
@@ -47,6 +48,13 @@ pub enum Key {
     Paste(String),
     /// Shift+Tab.
     BackTab,
+    /// An expanded Tab macro, recorded so that `.` repeats it: delete
+    /// `remove_before` characters (the trigger) before the cursor and
+    /// insert the expansion `body`.
+    Macro {
+        remove_before: usize,
+        body: String,
+    },
     /// An accepted completion, recorded so that `.` and counts repeat it:
     /// delete `remove_before` characters before the cursor and
     /// `remove_after` after it, then insert `before` + `after` with the
@@ -385,6 +393,12 @@ pub struct Vim {
     comp_dismissed: Option<Pos>,
     /// Labels, citations, files and definitions of the project, for Tab.
     pub index: std::rc::Rc<ProjectIndex>,
+    /// Tab macros: a trigger before the cursor that Tab expands.
+    pub macros: std::rc::Rc<Vec<TabMacro>>,
+    /// Expanded macros whose places Tab moves through, innermost last.
+    snippets: Vec<snippet::Active>,
+    /// The default text of the place the cursor is in: typing replaces it.
+    snip_default: Option<(Pos, Pos)>,
     /// The spell checker, once loaded (`None` while loading or turned off).
     pub spell: Option<std::rc::Rc<crate::spell::Spell>>,
     /// The open file is prose worth checking (TeX source).
@@ -1191,6 +1205,9 @@ impl Vim {
             completion: None,
             comp_dismissed: None,
             index: Default::default(),
+            macros: Default::default(),
+            snippets: Vec::new(),
+            snip_default: None,
             spell: None,
             spell_file: false,
             spell_states: Default::default(),
@@ -1340,6 +1357,7 @@ impl Vim {
         self.last_visual = None;
         self.block_insert = None;
         self.marks.clear();
+        self.end_snippets();
     }
 
     // ------------------------------------------------------------ mouse
@@ -1397,6 +1415,7 @@ impl Vim {
     }
 
     fn finish_insert_plain(&mut self, buf: &Buffer) {
+        self.end_snippets();
         self.block_insert = None;
         self.mode = Mode::Normal;
         self.cursor = buf.clamp(self.cursor, false);
@@ -3384,6 +3403,35 @@ impl Vim {
     // ------------------------------------------------------------ insert mode
 
     fn insert_key(&mut self, buf: &mut Buffer, key: Key) {
+        // Tab expands a macro trigger, and then moves through its places
+        // (Shift+Tab back). A menu that opened by itself does not stop
+        // this; once Tab has picked an item it drives the menu.
+        let menu_picked = self
+            .completion
+            .as_ref()
+            .is_some_and(|m| m.selected.is_some());
+        if self.mode == Mode::Insert && !self.replaying && !menu_picked {
+            let step = match key {
+                Key::Tab => match self.macro_at_cursor(buf) {
+                    Some((start, m)) => Some(Key::Macro {
+                        remove_before: self.cursor.col - start,
+                        body: m.expansion.clone(),
+                    }),
+                    None => self.live_snippet(buf).is_some().then_some(Key::Tab),
+                },
+                Key::BackTab => self.live_snippet(buf).is_some().then_some(Key::BackTab),
+                _ => None,
+            };
+            if let Some(step) = step {
+                self.completion = None;
+                if let Some(rec) = &mut self.recording {
+                    rec.push(step.clone());
+                }
+                self.insert.keys.push(step.clone());
+                self.insert_edit(buf, step);
+                return;
+            }
+        }
         // Keys that drive an open completion menu.
         let mut refresh = false;
         if let Some(menu) = &self.completion {
@@ -3474,6 +3522,7 @@ impl Vim {
                 }
                 self.mode = Mode::Normal;
                 self.comp_dismissed = None;
+                self.end_snippets();
                 self.marks.insert('^', self.cursor);
                 self.cursor = Pos::new(self.cursor.line, self.cursor.col.saturating_sub(1));
                 // A block insert copies the text to the other lines and
@@ -3516,6 +3565,7 @@ impl Vim {
                 }
                 // Moving breaks the undo step and the repeatable insert.
                 buf.checkpoint(self.cursor);
+                self.snip_default = None;
                 self.insert.keys.clear();
                 self.insert.count = 1;
                 self.recording = None;
@@ -3994,9 +4044,136 @@ impl Vim {
         }
     }
 
-    fn insert_edit(&mut self, buf: &mut Buffer, key: Key) {
+    /// The macro whose trigger is right before the cursor:
+    /// (where the trigger starts, the macro).
+    pub fn macro_at_cursor(&self, buf: &Buffer) -> Option<(usize, &TabMacro)> {
+        if self.mode != Mode::Insert || self.macros.is_empty() {
+            return None;
+        }
         let c = buf.clamp(self.cursor, true);
+        snippet::find(buf.line(c.line), c.col, &self.macros)
+    }
+
+    /// The innermost expanded macro the cursor is still in, where it is:
+    /// (start, end, places). Macros the cursor has left, or whose text was
+    /// changed out of shape, are dropped.
+    fn live_snippet(&mut self, buf: &Buffer) -> Option<(Pos, Pos, Vec<(Pos, Pos)>)> {
+        let c = self.cursor;
+        while let Some(top) = self.snippets.last() {
+            if let Some((start, end, stops)) = top.resolve(buf)
+                && start <= c
+                && c <= end
+            {
+                return Some((start, end, stops));
+            }
+            self.snippets.pop();
+        }
+        None
+    }
+
+    /// Whether Tab moves to a macro's next place here (for the menu's hint).
+    pub fn in_snippet(&self, buf: &Buffer) -> bool {
+        self.mode == Mode::Insert
+            && self.snippets.last().is_some_and(|top| {
+                top.resolve(buf)
+                    .is_some_and(|(s, e, _)| s <= self.cursor && self.cursor <= e)
+            })
+    }
+
+    /// Put the cursor in place `i` of the innermost macro. The last place
+    /// finishes the macro.
+    fn enter_stop(&mut self, buf: &Buffer, start: Pos, end: Pos, stops: &[(Pos, Pos)], i: usize) {
+        let (s, e) = stops[i];
+        self.cursor = e;
+        self.want_col = e.col;
+        self.snip_default = (s < e).then_some((s, e));
+        if i + 1 >= stops.len() {
+            self.snippets.pop();
+        } else if let Some(top) = self.snippets.last_mut() {
+            *top = snippet::Active::anchor(buf, start, end, stops, i);
+        }
+    }
+
+    fn end_snippets(&mut self) {
+        self.snippets.clear();
+        self.snip_default = None;
+    }
+
+    /// The default text of the macro place the cursor is in, which typing
+    /// replaces (drawn selected).
+    pub fn snippet_default(&self) -> Option<(Pos, Pos)> {
+        self.snip_default
+            .filter(|&(_, e)| self.mode == Mode::Insert && self.cursor == e)
+    }
+
+    fn insert_edit(&mut self, buf: &mut Buffer, key: Key) {
+        let mut c = buf.clamp(self.cursor, true);
+        // Typing over a macro place's default text replaces it; deleting
+        // removes it all.
+        if let Some((s, e)) = self.snip_default.take()
+            && c == e
+            && s < e
+        {
+            match key {
+                Key::Char(_)
+                | Key::Paste(_)
+                | Key::Enter
+                | Key::Ctrl('j')
+                | Key::Ctrl('m')
+                | Key::Complete { .. }
+                | Key::Macro { .. } => {
+                    buf.delete(s, e);
+                    self.cursor = s;
+                    c = s;
+                }
+                Key::Backspace | Key::Ctrl('h') | Key::Ctrl('w') | Key::Delete => {
+                    buf.delete(s, e);
+                    self.cursor = s;
+                    return;
+                }
+                _ => {}
+            }
+        }
         match key {
+            Key::Macro {
+                remove_before,
+                body,
+            } => {
+                let start = Pos::new(c.line, c.col.saturating_sub(remove_before));
+                buf.delete(start, c);
+                let indent = buf.indent_of(c.line);
+                let exp = snippet::parse(&body, &indent, &self.indent_unit());
+                let end = buf.insert(start, &exp.text);
+                let stops: Vec<(Pos, Pos)> = exp
+                    .stops
+                    .iter()
+                    .map(|s| {
+                        (
+                            snippet::offset_pos(start, &exp.text, s.start),
+                            snippet::offset_pos(start, &exp.text, s.end),
+                        )
+                    })
+                    .collect();
+                // Macros inside macros: keep a few levels.
+                if self.snippets.len() >= 8 {
+                    self.snippets.remove(0);
+                }
+                self.snippets
+                    .push(snippet::Active::anchor(buf, start, end, &stops, 0));
+                self.enter_stop(buf, start, end, &stops, 0);
+            }
+            Key::Tab | Key::BackTab if self.live_snippet(buf).is_some() => {
+                let Some((start, end, stops)) = self.live_snippet(buf) else {
+                    return;
+                };
+                let at = self.snippets.last().map_or(0, |s| s.at);
+                let next = if key == Key::Tab {
+                    (at + 1).min(stops.len() - 1)
+                } else {
+                    at.saturating_sub(1)
+                };
+                self.enter_stop(buf, start, end, &stops, next);
+            }
             Key::Char(ch) => {
                 if self.mode == Mode::Replace && c.col < buf.line_len(c.line) {
                     buf.replace_char(c, ch);
@@ -4711,6 +4888,7 @@ mod tests {
                             "CR" => Key::Enter,
                             "BS" => Key::Backspace,
                             "Tab" => Key::Tab,
+                            "S-Tab" => Key::BackTab,
                             "Del" => Key::Delete,
                             "lt" => Key::Char('<'),
                             n if n.starts_with("C-") => Key::Ctrl(n.chars().nth(2).unwrap()),
@@ -5096,6 +5274,131 @@ mod tests {
         assert_eq!(t2.text(), "\\cite{knuth84}");
         assert!(fx.is_empty(), "{fx:?}");
         assert_eq!(t2.keys(":Refs<CR>"), vec![Effect::References]);
+    }
+
+    fn with_macros(text: &str) -> T {
+        let mut t = T::new(text);
+        t.v.macros = std::rc::Rc::new(snippet::defaults());
+        t
+    }
+
+    #[test]
+    fn tab_expands_macros_and_moves_through_their_places() {
+        let mut t = with_macros("");
+        t.keys("ifra<Tab>");
+        assert_eq!(t.text(), "\\frac{}{}");
+        assert_eq!(t.cur(), (0, 6), "in the numerator");
+        t.keys("a<Tab>b<Tab>c<Esc>");
+        assert_eq!(t.text(), "\\frac{a}{b}c");
+        // One undo step.
+        t.keys("u");
+        assert_eq!(t.text(), "");
+
+        // Defaults are replaced by typing, kept by Tab.
+        let mut t = with_macros("");
+        t.keys("ilim<Tab>");
+        assert_eq!(t.text(), "\\lim_{n \\to \\infty}");
+        assert_eq!(
+            t.v.snippet_default(),
+            Some((Pos::new(0, 6), Pos::new(0, 7)))
+        );
+        t.keys("k<Tab><Tab>!<Esc>");
+        assert_eq!(t.text(), "\\lim_{k \\to \\infty}!");
+        // Backspace takes the whole default away.
+        let mut t = with_macros("");
+        t.keys("ilim<Tab><Tab><BS>0<Esc>");
+        assert_eq!(t.text(), "\\lim_{n \\to 0}");
+
+        // Macros inside macros, and Shift+Tab goes back, with the place's
+        // text picked so typing replaces it (an arrow key keeps it).
+        let mut t = with_macros("");
+        t.keys("ifra<Tab>sq<Tab>2<Tab><Tab>3<S-Tab>");
+        assert_eq!(t.text(), "\\frac{\\sqrt{2}}{3}");
+        assert_eq!(
+            t.v.snippet_default(),
+            Some((Pos::new(0, 6), Pos::new(0, 14)))
+        );
+        t.keys("x<Tab><Tab>.<Esc>");
+        assert_eq!(t.text(), "\\frac{x}{3}.");
+        let mut t = with_macros("");
+        t.keys("ifra<Tab>ab<Tab>3<S-Tab>");
+        t.v.cursor = Pos::new(0, 7);
+        t.keys("<Del>");
+        assert_eq!(t.v.snippet_default(), None);
+        // Tab into a filled place picks its text too.
+        t.keys("<Tab>4<Esc>");
+        assert_eq!(t.text(), "\\frac{a}{4}");
+
+        // Several lines: the place can grow lines, and the expansion keeps
+        // the indentation.
+        let mut t = with_macros("  ");
+        t.keys("Adm<Tab>x<CR>y<Tab>z<Esc>");
+        assert_eq!(t.text(), "  \\[\n    x\n    y\n  \\]z");
+        let mut t = with_macros("");
+        t.keys("ifra<Tab>a<CR>b<Tab>c<Esc>");
+        assert_eq!(t.text(), "\\frac{a\nb}{c}");
+
+        // Inline math: the dollars stay.
+        let mut t = with_macros("");
+        t.keys("imk<Tab>x<Tab>.<Esc>");
+        assert_eq!(t.text(), "$x$.");
+    }
+
+    #[test]
+    fn macros_only_expand_whole_triggers() {
+        let mut t = with_macros("");
+        t.v.opts.complete = false;
+        // Part of a word or of a command: Tab indents as usual.
+        t.keys("ixfra<Tab><Esc>");
+        assert_eq!(t.text(), "xfra  ");
+        let mut t = with_macros("");
+        t.v.opts.complete = false;
+        t.keys("i\\sum<Tab><Esc>");
+        assert_eq!(t.text(), "\\sum  ");
+        // After a symbol it works.
+        let mut t = with_macros("");
+        t.keys("i(fra<Tab>1<Esc>");
+        assert_eq!(t.text(), "(\\frac{1}{})");
+        // No macros, no expansion.
+        let mut t = T::new("");
+        t.v.opts.complete = false;
+        t.keys("ifra<Tab><Esc>");
+        assert_eq!(t.text(), "fra ");
+    }
+
+    #[test]
+    fn macro_places_end_when_the_cursor_leaves() {
+        let mut t = with_macros("");
+        t.v.opts.complete = false;
+        t.keys("ifra<Tab><Esc>A<Tab><Esc>");
+        assert_eq!(t.text(), "\\frac{}{} ", "Esc ended the macro");
+        // Moving out of it with the arrows.
+        let mut t = with_macros("x ");
+        t.v.opts.complete = false;
+        t.keys("Afra<Tab>");
+        t.v.cursor = Pos::new(0, 0);
+        t.keys("<Tab><Esc>");
+        assert_eq!(t.text(), "  x \\frac{}{}");
+    }
+
+    #[test]
+    fn a_menu_that_opened_by_itself_does_not_stop_a_macro() {
+        let mut t = with_macros("fraction fragile\n");
+        t.keys("Gifra");
+        assert!(t.v.completion().is_some(), "the word menu is open");
+        t.keys("<Tab>1<Tab>2<Esc>");
+        assert_eq!(t.text(), "fraction fragile\n\\frac{1}{2}");
+        // Once Tab picked an item, it drives the menu.
+        let mut t = with_macros("fraction fragile\n");
+        t.keys("Gifrac<C-n><Tab><Esc>");
+        assert!(!t.text().contains("\\frac"), "{}", t.text());
+    }
+
+    #[test]
+    fn dot_repeats_an_expanded_macro() {
+        let mut t = with_macros("");
+        t.keys("ofra<Tab>a<Tab>b<Esc>j.");
+        assert_eq!(t.text(), "\n\\frac{a}{b}\n\\frac{a}{b}");
     }
 
     /// Type `text` in insert mode at the end of the buffer with a

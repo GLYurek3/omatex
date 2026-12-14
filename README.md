@@ -74,7 +74,7 @@ The editor uses its own Vim engine. It supports:
 - **Scrolling:** `Ctrl-d/u/f/b/e/y`, `zz zt zb`.
 - **Spelling:** `]s` and `[s` (next and previous misspelled word), `z=` (suggestions), `zg` (add the word to your dictionary).
 - **Quitting:** `ZZ ZQ`.
-- **Insert mode:** autoindent, plus `Ctrl-w`, `Ctrl-u`, `Ctrl-t` and `Ctrl-d` (also `Shift+Tab`). Tab completes and brackets close themselves; see [Completion and brackets](#completion-and-brackets).
+- **Insert mode:** autoindent, plus `Ctrl-w`, `Ctrl-u`, `Ctrl-t` and `Ctrl-d` (also `Shift+Tab`). Tab completes and brackets close themselves; see [Completion and brackets](#completion-and-brackets). Tab also expands macros such as `fra` → `\frac{}{}`; see [Tab macros](#tab-macros).
 - **Ex commands:**
   - Ranges: `%`, `.`, `$`, numbers and `'<,'>`.
   - `:w`, `:q`, `:wq`, `:x`. Quitting goes back to the project list.
@@ -172,6 +172,33 @@ If you prefer the menu only on demand, turn off **Show suggestions while typing*
 
 Both can be switched off in Settings (or with `:set noap`).
 
+## Tab macros
+
+In insert mode, type a macro's trigger and press **Tab**: `fra` becomes `\frac{}{}` with the cursor in the numerator. **Tab** then moves to the next place (the denominator) and, after the last one, out past the closing brace. **Shift+Tab** goes back. Some places come filled in, shown selected: `lim` gives `\lim_{n \to \infty}` with `n` selected. Typing replaces the selected text, and Tab keeps it. Macros work inside macros (`fra`, Tab, `sq`, Tab gives `\frac{\sqrt{}}{}`). The whole expansion is one step for `u`, and `.` repeats it.
+
+A trigger that starts with a letter expands only at the start of a word, and one that ends with a letter only at the end of one, so `\sum`, `summary` and `sum|mer` leave `sum` alone. When the completion menu has opened by itself, Tab still expands the macro, and its footer says so. Inside a macro, Tab moves to the next place rather than picking from the menu; `Ctrl-n` picks. Leaving the macro (Esc, the arrow keys, a click elsewhere) ends it, and Tab works as usual again.
+
+OmaTeX starts with these macros. Change, delete or add your own in Settings → **Tab macros**:
+
+| Trigger | Becomes | | Trigger | Becomes |
+|---|---|---|---|---|
+| `fra` | `\frac{·}{·}` | | `dm` | `\[ · \]` on three lines |
+| `sq` | `\sqrt{·}` | | `ali` | an `align*` environment |
+| `sum` | `\sum_{i=1}^{n}` | | `bf` | `\textbf{·}` |
+| `int` | `\int_{·}^{·}` | | `ita` | `\textit{·}` |
+| `lim` | `\lim_{n \to \infty}` | | `sec` | `\section{·}` |
+| `mk` | `$·$` | | `fig` | a `figure` with `\includegraphics`, caption and label |
+
+**Writing an expansion:**
+- `$1`, `$2` ... `$9` are the places, visited in that order.
+- `$0` is where the cursor ends up. Without it, the cursor ends at the end.
+- `${1:text}` is a place holding `text`.
+- A `$` that is not followed by a digit stays a `$`, so `$$1$` is inline math with the cursor inside.
+- A new line in the expansion keeps the indentation of the line you typed the trigger on, and a tab is one indent step.
+- Triggers cannot contain spaces or a backslash.
+
+**Add the missing defaults** brings back any default macros you deleted. Turn macros off with **Tab expands macros**. The macros are saved in `config.toml`.
+
 ## Spell checking
 
 OmaTeX checks the prose in `.tex` files against the system's English Hunspell dictionary (`hunspell-en_us`). Misspelled words get a red wavy underline. The word you are typing is left alone until you move off it.
@@ -248,7 +275,7 @@ Right-click a tag, in the sidebar or on a project, to pick its color. The eight 
 ~/.local/share/omatex/templates/<id>/              your templates
 ~/.local/share/omatex/dictionary.txt               your spelling dictionary
 ~/.local/share/omatex/library.bib                  your reference library (BibTeX)
-~/.config/omatex/config.toml                       settings
+~/.config/omatex/config.toml                       settings, including your Tab macros
 ```
 
 `OMATEX_HOME=/some/dir` keeps projects, settings and downloads inside that folder instead. This is useful for trying things out.
@@ -257,7 +284,7 @@ Because the `files/` folders are plain git repositories, you can also use `git l
 
 ## Settings
 
-**⚙ Settings** (on the project list, or the gear in a project) has six pages: **Editor**, **Spelling & completion**, **Compiling & PDF**, **References**, **Projects** and **History & signing**. Each setting shows what it does under its name; switches turn things on and off, and settings that depend on another are dimmed while it is off. Changes apply and are saved at once. `Esc` closes the window.
+**⚙ Settings** (on the project list, or the gear in a project) has seven pages: **Editor**, **Spelling & completion**, **Tab macros**, **Compiling & PDF**, **References**, **Projects** and **History & signing**. Each setting shows what it does under its name; switches turn things on and off, and settings that depend on another are dimmed while it is off. Changes apply and are saved at once. `Esc` closes the window.
 
 ## Omarchy integration
 

@@ -11,6 +11,7 @@ pub enum SettingsPage {
     #[default]
     Editor,
     Writing,
+    Macros,
     Compiling,
     References,
     Projects,
@@ -18,9 +19,10 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 6] = [
+    pub const ALL: [SettingsPage; 7] = [
         SettingsPage::Editor,
         SettingsPage::Writing,
+        SettingsPage::Macros,
         SettingsPage::Compiling,
         SettingsPage::References,
         SettingsPage::Projects,
@@ -31,6 +33,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Editor => "Editor",
             SettingsPage::Writing => "Spelling & completion",
+            SettingsPage::Macros => "Tab macros",
             SettingsPage::Compiling => "Compiling & PDF",
             SettingsPage::References => "References",
             SettingsPage::Projects => "Projects",
@@ -42,6 +45,7 @@ impl SettingsPage {
         match self {
             SettingsPage::Editor => "✏",
             SettingsPage::Writing => "📚",
+            SettingsPage::Macros => "⚡",
             SettingsPage::Compiling => "▶",
             SettingsPage::References => "📖",
             SettingsPage::Projects => "🗀",
@@ -306,4 +310,198 @@ pub fn note(ui: &mut Ui, sub: bool, text: &str, color: egui::Color32) {
         }
         ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
     });
+}
+
+/// The Tab macros page: turn them on or off, and edit the list. Returns
+/// whether anything changed.
+pub fn macros_page(ui: &mut Ui, c: &Colors, s: &mut crate::config::Settings) -> bool {
+    use crate::editor::snippet::{self, TabMacro};
+    let mut changed = false;
+    section(ui, c, "Tab macros", |ui| {
+        changed |= toggle_row(
+            ui,
+            c,
+            false,
+            "Tab expands macros",
+            "In insert mode, type a trigger and press Tab: fra becomes \\frac{}{} with the \
+             cursor in the numerator. Tab then moves to the next place and Shift+Tab back.",
+            &mut s.tab_macros,
+        );
+    });
+
+    let add_id = egui::Id::unique("macro-trigger-new");
+    let mut focus_new = false;
+    ui.add_enabled_ui(s.tab_macros, |ui| {
+        section(ui, c, "Your macros", |ui| {
+            let mono = egui::TextStyle::Monospace;
+            let trig_w = 96.0;
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [trig_w, 14.0],
+                    egui::Label::new(RichText::new("Trigger").small().color(c.dim)),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("Becomes").small().color(c.dim));
+            });
+            ui.add_space(2.0);
+            let mut remove = None;
+            let n = s.macros.len();
+            for i in 0..n {
+                // A trigger used by an earlier macro never expands.
+                let dup = s.macros[..i]
+                    .iter()
+                    .any(|m| !m.trigger.is_empty() && m.trigger == s.macros[i].trigger);
+                let m = &mut s.macros[i];
+                ui.horizontal_top(|ui| {
+                    let mut te = egui::TextEdit::singleline(&mut m.trigger)
+                        .id_salt(("macro-trigger", i))
+                        .font(mono.clone())
+                        .hint_text("trigger")
+                        .desired_width(trig_w - 8.0);
+                    if i + 1 == n {
+                        te = te.id(add_id);
+                    }
+                    changed |= ui.add(te).changed();
+                    ui.add_space(6.0);
+                    let rows = m.expansion.lines().count().clamp(1, 12);
+                    let w = ui.available_width() - 40.0;
+                    // Lines are shown as written, not wrapped: a long one
+                    // scrolls sideways.
+                    let font = mono.resolve(ui.style());
+                    let color = if ui.is_enabled() { c.fg } else { c.faint };
+                    let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _wrap: f32| {
+                        ui.painter().layout_job(egui::text::LayoutJob::simple(
+                            text.as_str().to_owned(),
+                            font.clone(),
+                            color,
+                            f32::INFINITY,
+                        ))
+                    };
+                    ui.allocate_ui_with_layout(vec2(w, 0.0), Layout::top_down(Align::Min), |ui| {
+                        ui.set_width(w);
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("macro-expansion-scroll", i))
+                            .max_width(w)
+                            .show(ui, |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::TextEdit::multiline(&mut m.expansion)
+                                            .id_salt(("macro-expansion", i))
+                                            .layouter(&mut layouter)
+                                            // Tab types a tab: one indent step.
+                                            .lock_focus(true)
+                                            .hint_text("\\frac{$1}{$2}")
+                                            .desired_rows(rows)
+                                            .desired_width(w),
+                                    )
+                                    .changed();
+                            });
+                    });
+                    if ui
+                        .small_button("🗑")
+                        .on_hover_text("Delete this macro")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                });
+                let problem = snippet::trigger_problem(&m.trigger)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        dup.then(|| {
+                            format!("\"{}\" is used above: this one never expands", m.trigger)
+                        })
+                    });
+                if let Some(p) = problem {
+                    note(ui, false, &p, c.error);
+                }
+                ui.add_space(4.0);
+            }
+            if let Some(i) = remove {
+                s.macros.remove(i);
+                changed = true;
+            }
+            if s.macros.is_empty() {
+                note(ui, false, "No macros yet.", c.dim);
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("✚  Add a macro").clicked() {
+                    s.macros.push(TabMacro::new("", ""));
+                    changed = true;
+                    focus_new = true;
+                }
+                let missing: Vec<TabMacro> = snippet::defaults()
+                    .into_iter()
+                    .filter(|d| !s.macros.iter().any(|m| m.trigger == d.trigger))
+                    .collect();
+                if !missing.is_empty()
+                    && ui
+                        .button(format!(
+                            "↺  Add the {} missing default{}",
+                            missing.len(),
+                            if missing.len() == 1 { "" } else { "s" }
+                        ))
+                        .on_hover_text(
+                            missing
+                                .iter()
+                                .map(|m| {
+                                    format!(
+                                        "{}  →  {}",
+                                        m.trigger,
+                                        m.expansion.replace('\n', " ⏎ ")
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                        .clicked()
+                {
+                    s.macros.extend(missing);
+                    changed = true;
+                }
+            });
+        });
+    });
+    if focus_new {
+        ui.ctx().memory_mut(|m| m.request_focus(add_id));
+    }
+
+    section(ui, c, "Writing an expansion", |ui| {
+        let lines: [(&str, &str); 6] = [
+            ("$1, $2 ... $9", "Places, visited in this order by Tab."),
+            ("$0", "Where the cursor ends up. Without it, the end."),
+            (
+                "${1:n}",
+                "A place holding n. Typing replaces it; Tab keeps it.",
+            ),
+            (
+                "$$1$",
+                "A $ not followed by a digit stays a $: this is $·$.",
+            ),
+            (
+                "new line",
+                "The next line keeps the indentation of the trigger's line.",
+            ),
+            ("tab", "One indent step, as set on the Editor page."),
+        ];
+        for (code, what) in lines {
+            ui.horizontal(|ui| {
+                ui.add_sized(
+                    [110.0, 16.0],
+                    egui::Label::new(RichText::new(code).monospace().color(c.accent)),
+                );
+                ui.add(egui::Label::new(RichText::new(what).small().color(c.dim)).wrap());
+            });
+        }
+        ui.add_space(4.0);
+        note(
+            ui,
+            false,
+            "A trigger that starts with a letter only expands at the start of a word, so \
+             \\sum and summary leave sum alone. Macros inside macros work too.",
+            c.dim,
+        );
+    });
+    changed
 }

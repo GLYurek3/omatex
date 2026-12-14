@@ -630,7 +630,19 @@ impl EditorView {
             }
         }
 
-        let sel = vim.selection();
+        // A macro place's default text shows as selected: typing replaces it.
+        let sel = vim.selection().or_else(|| {
+            vim.snippet_default().map(|(s, e)| super::vim::Selection {
+                start: s,
+                end: if e.col > 0 {
+                    Pos::new(e.line, e.col - 1)
+                } else {
+                    Pos::new(e.line - 1, buf.line_len(e.line - 1))
+                },
+                linewise: false,
+                block: None,
+            })
+        });
         let mode = vim.mode();
         let search_re = vim.highlight_regex();
         let last_row = (first_row + view_rows + 2).min(total_rows);
@@ -1022,6 +1034,10 @@ impl EditorView {
         // The footer says how to use the menu, since it opens by itself.
         let footer = true;
         let footer_text = match menu.selected {
+            None if let Some((_, m)) = vim.macro_at_cursor(buf) => {
+                format!("Tab: {} macro  ·  Ctrl+N choose", m.trigger)
+            }
+            None if vim.in_snippet(buf) => "Tab: next place  ·  Ctrl+N choose".to_string(),
             None if n == 1 => "Tab accept".to_string(),
             None => format!("{n} matches  ·  Tab / Shift+Tab choose"),
             Some(s) => format!("{} of {n}  ·  Tab next  ·  Enter accept", s + 1),

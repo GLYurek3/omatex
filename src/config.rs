@@ -181,9 +181,14 @@ pub struct Settings {
     /// `\cite{` also offers references from the library, copying the one
     /// chosen into the project.
     pub cite_from_library: bool,
+    /// Tab after a macro's trigger expands it.
+    pub tab_macros: bool,
     /// Chosen tag colors: a theme color name (`blue`, `accent`, ...) or
     /// `#rrggbb`. Tags not listed get an automatic color.
     pub tag_colors: std::collections::BTreeMap<String, String>,
+    /// Tab macros: `fra` → `\frac{$1}{$2}`... (after the tables above, as
+    /// TOML wants).
+    pub macros: Vec<crate::editor::snippet::TabMacro>,
 }
 
 impl Default for Settings {
@@ -216,7 +221,9 @@ impl Default for Settings {
             online_lookup: true,
             cite_command: "cite".to_string(),
             cite_from_library: true,
+            tab_macros: true,
             tag_colors: Default::default(),
+            macros: crate::editor::snippet::defaults(),
         }
     }
 }
@@ -312,5 +319,33 @@ mod tag_color_tests {
         assert_eq!(back.spell_dict, s.spell_dict);
         let old: Settings = toml::from_str("autocommit = true\n").unwrap();
         assert!(old.tag_colors.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod macro_tests {
+    use super::*;
+    use crate::editor::snippet::TabMacro;
+
+    #[test]
+    fn macros_are_saved_and_old_configs_get_the_defaults() {
+        let mut s = Settings::default();
+        s.tag_colors.insert("thesis".into(), "blue".into());
+        s.macros = vec![
+            TabMacro::new("fra", "\\frac{$1}{$2}"),
+            TabMacro::new("dm", "\\[\n\t$1 \"quoted\" 'x'\n\\]"),
+        ];
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Settings = toml::from_str(&text).unwrap();
+        assert_eq!(back.macros, s.macros, "{text}");
+        assert_eq!(back.tag_colors, s.tag_colors);
+        // Deleting them all is kept.
+        s.macros.clear();
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(back.macros.is_empty());
+        // Configs from before macros start with the defaults, turned on.
+        let old: Settings = toml::from_str("autocommit = true\n").unwrap();
+        assert_eq!(old.macros, crate::editor::snippet::defaults());
+        assert!(old.tab_macros);
     }
 }

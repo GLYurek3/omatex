@@ -742,6 +742,9 @@ impl OmatexApp {
                     });
                 });
             }
+            SettingsPage::Macros => {
+                changed |= crate::settings_view::macros_page(ui, c, s);
+            }
             SettingsPage::Compiling => {
                 section(ui, c, "Compiling", |ui| {
                     changed |= toggle_row(
