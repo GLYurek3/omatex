@@ -14,6 +14,8 @@ pub enum Filter {
     Trash,
     Tag(String),
     Templates,
+    /// The reference library.
+    References,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,7 +114,7 @@ impl HomeState {
                 Filter::Archived => p.meta.archived && !p.meta.trashed,
                 Filter::Trash => p.meta.trashed,
                 Filter::Tag(t) => !p.meta.trashed && p.meta.tags.iter().any(|x| x == t),
-                Filter::Templates => false,
+                Filter::Templates | Filter::References => false,
             })
             .filter(|p| {
                 q.is_empty()
@@ -628,6 +630,17 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                 "Templates",
                 Some(st.templates.len()),
             );
+            let was = st.filter == Filter::References;
+            nav(
+                ui,
+                st,
+                Filter::References,
+                "References",
+                Some(sh.library.entries.len()),
+            );
+            if !was && st.filter == Filter::References {
+                sh.refs.opened(false);
+            }
             ui.add_space(14.0);
             ui.label(RichText::new("TAGS").small().strong().color(c.dim));
             let tags = sh.store.all_tags(&st.projects);
@@ -693,12 +706,24 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                 templates_ui(st, ui, sh, &c);
                 return;
             }
+            if st.filter == Filter::References {
+                ui.label(RichText::new("References").heading().strong());
+                ui.label(
+                    RichText::new(
+                        "Your reference library, shared by all your projects. In a project, 📖 References (Ctrl+Shift+R) cites from it.",
+                    )
+                    .color(c.dim),
+                );
+                ui.add_space(12.0);
+                let _ = crate::refs_view::show(ui, &c, sh.settings, sh.library, sh.refs, None);
+                return;
+            }
             let title = match &st.filter {
                 Filter::All => "All Projects".to_string(),
                 Filter::Archived => "Archived Projects".to_string(),
                 Filter::Trash => "Trash".to_string(),
                 Filter::Tag(t) => format!("Tag: {t}"),
-                Filter::Templates => unreachable!(),
+                Filter::Templates | Filter::References => unreachable!(),
             };
             ui.horizontal(|ui| {
                 ui.label(RichText::new(title).heading().strong());
@@ -1540,6 +1565,8 @@ mod import_ui_tests {
         _rx: std::sync::mpsc::Receiver<JobMsg>,
         show_settings: bool,
         home: HomeState,
+        library: crate::library::Library,
+        refs: crate::refs_view::RefsState,
     }
 
     impl Rig {
@@ -1550,6 +1577,7 @@ mod import_ui_tests {
             let palette = Palette::fallback();
             let (tx, rx) = std::sync::mpsc::channel();
             let home = HomeState::new(&store);
+            let library = crate::library::Library::load(dir.join("library.bib"));
             Rig {
                 ctx: egui::Context::default(),
                 _dir: d,
@@ -1570,6 +1598,8 @@ mod import_ui_tests {
                 _rx: rx,
                 show_settings: false,
                 home,
+                library,
+                refs: Default::default(),
             }
         }
 
@@ -1621,6 +1651,8 @@ mod import_ui_tests {
                     toasts: &mut self.toasts,
                     jobs: &self.tx,
                     show_settings: &mut self.show_settings,
+                    library: &mut self.library,
+                    refs: &mut self.refs,
                 };
                 open = home_ui(&mut self.home, ui, &mut sh);
             });
@@ -1677,6 +1709,29 @@ mod import_ui_tests {
     }
 
     const DOC: &str = "\\documentclass{article}\n\\begin{document}\nx\n\\end{document}\n";
+
+    #[test]
+    fn the_references_page_takes_the_keyboard() {
+        let mut r = Rig::new();
+        std::fs::write(
+            r.dir.join("library.bib"),
+            "@book{knuth1984, author={Knuth, Donald}, title={The TeXbook}, year={1984}}\n",
+        )
+        .unwrap();
+        r.library = crate::library::Library::load(r.dir.join("library.bib"));
+        r.store.create("A", "builtin-blank").unwrap();
+        r.home.reload(&r.store);
+        r.home.filter = Filter::References;
+        r.refs.opened(false);
+        r.frame(Vec::new());
+        // Typing goes to the search box, not to the project list's keys
+        // (n would start a new project).
+        r.frame_with(Vec::new(), vec![egui::Event::Text("knuth n".into())]);
+        r.frame(Vec::new());
+        assert_eq!(r.refs.search_text(), "knuth n");
+        assert!(r.home.modal.is_none());
+        assert!(r.home.filter == Filter::References);
+    }
 
     #[test]
     fn pinned_projects_stay_at_the_top() {

@@ -172,6 +172,15 @@ pub struct Settings {
     pub restore_position: bool,
     /// ...unless it was last open this many days ago or more.
     pub restore_position_days: u32,
+    /// The reference manager may look references up online by DOI, arXiv
+    /// ID or ISBN.
+    pub online_lookup: bool,
+    /// The command the reference manager cites with: `cite`, `citep`,
+    /// `parencite`...
+    pub cite_command: String,
+    /// `\cite{` also offers references from the library, copying the one
+    /// chosen into the project.
+    pub cite_from_library: bool,
     /// Chosen tag colors: a theme color name (`blue`, `accent`, ...) or
     /// `#rrggbb`. Tags not listed get an automatic color.
     pub tag_colors: std::collections::BTreeMap<String, String>,
@@ -204,6 +213,9 @@ impl Default for Settings {
             signing_key: String::new(),
             restore_position: true,
             restore_position_days: 90,
+            online_lookup: true,
+            cite_command: "cite".to_string(),
+            cite_from_library: true,
             tag_colors: Default::default(),
         }
     }
@@ -228,6 +240,11 @@ impl Settings {
                 s.editor_font_size = s.editor_font_size.clamp(8.0, 40.0);
                 s.shiftwidth = s.shiftwidth.clamp(1, 16);
                 s.text_width = s.text_width.clamp(20, 200);
+                if s.cite_command.is_empty()
+                    || !s.cite_command.chars().all(|c| c.is_ascii_alphabetic())
+                {
+                    s.cite_command = "cite".to_string();
+                }
                 s
             })
             .unwrap_or_default()

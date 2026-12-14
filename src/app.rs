@@ -69,6 +69,9 @@ pub struct Shared<'a> {
     pub toasts: &'a mut Toasts,
     pub jobs: &'a Sender<JobMsg>,
     pub show_settings: &'a mut bool,
+    /// The personal reference library, and the reference manager's state.
+    pub library: &'a mut crate::library::Library,
+    pub refs: &'a mut crate::refs_view::RefsState,
 }
 
 pub struct OmatexApp {
@@ -83,6 +86,8 @@ pub struct OmatexApp {
     pub home: crate::home::HomeState,
     pub ws: Option<Workspace>,
     pub show_settings: bool,
+    pub library: crate::library::Library,
+    pub refs: crate::refs_view::RefsState,
     title: String,
     pub startup_error: Option<String>,
     /// GPG secret keys for the signing setting, loaded when Settings opens.
@@ -121,6 +126,13 @@ impl OmatexApp {
         }
         let settings = Settings::load();
         crate::git::set_signing(settings.signing());
+        let library = crate::library::Library::load(crate::library::Library::default_path());
+        if !library.load_errors.is_empty() {
+            startup_error = Some(format!(
+                "Part of your reference library could not be read ({}). A backup is kept when it is next saved.",
+                library.load_errors[0]
+            ));
+        }
         let mut app = Self {
             home: crate::home::HomeState::new(&store),
             store,
@@ -133,6 +145,8 @@ impl OmatexApp {
             jobs_rx,
             ws: None,
             show_settings: false,
+            library,
+            refs: Default::default(),
             settings_page: Default::default(),
             title: String::new(),
             startup_error,
@@ -773,6 +787,85 @@ impl OmatexApp {
                     );
                 });
             }
+            SettingsPage::References => {
+                section(ui, c, "Citing", |ui| {
+                    row_w(
+                        ui,
+                        c,
+                        false,
+                        "Cite with",
+                        "The command 📖 References inserts. natbib has \\citep and \\citet, biblatex \\parencite, \\textcite and \\autocite.",
+                        150.0,
+                        |ui| {
+                            egui::ComboBox::from_id_salt("cite-command")
+                                .selected_text(format!("\\{}", s.cite_command))
+                                .width(140.0)
+                                .show_ui(ui, |ui| {
+                                    for cmd in [
+                                        "cite",
+                                        "citep",
+                                        "citet",
+                                        "parencite",
+                                        "textcite",
+                                        "autocite",
+                                        "footcite",
+                                    ] {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut s.cite_command,
+                                                cmd.to_string(),
+                                                format!("\\{cmd}"),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        },
+                    );
+                    divider(ui, c);
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Suggest library references in \\cite{",
+                        "Typing in \\cite{ also searches your library by author, title or year. \
+                         The reference you pick is copied into the project's .bib file.",
+                        &mut s.cite_from_library,
+                    );
+                });
+                section(ui, c, "Library", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Look references up online",
+                        "Pasting a DOI, an arXiv ID or an ISBN fills in the reference from \
+                         doi.org, arXiv or Open Library. Only that identifier is sent.",
+                        &mut s.online_lookup,
+                    );
+                    divider(ui, c);
+                    let path = self.library.path().to_path_buf();
+                    let n = self.library.entries.len();
+                    row_w(
+                        ui,
+                        c,
+                        false,
+                        &format!(
+                            "Library file · {n} reference{}",
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        &path.display().to_string(),
+                        150.0,
+                        |ui| {
+                            if ui.button("🗁  Open folder").clicked()
+                                && let Some(dir) = path.parent()
+                            {
+                                let _ = std::fs::create_dir_all(dir);
+                                crate::util::open_external(dir);
+                            }
+                        },
+                    );
+                });
+            }
             SettingsPage::Projects => {
                 section(ui, c, "Opening a project", |ui| {
                     changed |= toggle_row(
@@ -915,6 +1008,8 @@ impl eframe::App for OmatexApp {
                 toasts: &mut self.toasts,
                 jobs: &self.jobs_tx,
                 show_settings: &mut self.show_settings,
+                library: &mut self.library,
+                refs: &mut self.refs,
             };
             match &mut self.ws {
                 Some(ws) => action = ws.ui(ui, &mut shared),

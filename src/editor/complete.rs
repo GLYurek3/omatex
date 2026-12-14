@@ -66,6 +66,11 @@ pub struct ProjectIndex {
     pub labels: Vec<(String, String)>,
     /// (key, title or entry type)
     pub cites: Vec<(String, String)>,
+    /// References in the personal library: (key, "library · title").
+    pub library: Vec<(String, String)>,
+    /// What `\cite{` searches in (authors, title, year...) by key, for
+    /// the project's entries and the library's.
+    pub cite_search: HashMap<String, String>,
     /// Project files, relative to the project root, with `/` separators.
     pub files: Vec<String>,
     /// Commands defined with \newcommand and friends (with the backslash).
@@ -153,40 +158,42 @@ impl ProjectIndex {
 
     /// Collect entry keys from a .bib file, with the title when there is one.
     pub fn add_bib(&mut self, text: &str) {
-        let mut entry: Option<usize> = None;
-        for line in text.lines() {
-            let t = line.trim_start();
-            if let Some(rest) = t.strip_prefix('@') {
-                entry = None;
-                let Some(open) = rest.find(['{', '(']) else {
-                    continue;
-                };
-                let kind = rest[..open].trim().to_ascii_lowercase();
-                if matches!(kind.as_str(), "comment" | "string" | "preamble") {
-                    continue;
-                }
-                let key = rest[open + 1..].split(',').next().unwrap_or("").trim();
-                if !key.is_empty() && !key.contains(char::is_whitespace) {
-                    self.cites.push((key.to_string(), kind));
-                    entry = Some(self.cites.len() - 1);
-                }
-            } else if let Some(idx) = entry {
-                let lower = t.to_ascii_lowercase();
-                if let Some(rest) = lower.strip_prefix("title")
-                    && rest.trim_start().starts_with('=')
-                {
-                    let value = &t[t.find('=').unwrap() + 1..];
-                    let title: String = value
-                        .chars()
-                        .filter(|c| !matches!(c, '{' | '}' | '"'))
-                        .collect();
-                    let title = title.trim().trim_end_matches(',').trim();
-                    if !title.is_empty() {
-                        self.cites[idx].1 = title.to_string();
-                    }
-                }
-            }
+        for l in crate::bib::parse(text).entries {
+            let e = l.entry;
+            let title = e.title();
+            let detail = if title.is_empty() {
+                e.kind.clone()
+            } else {
+                title
+            };
+            self.cite_search.insert(e.key.clone(), e.haystack());
+            self.cites.push((e.key, detail));
         }
+    }
+
+    /// The personal library's references, offered after the project's.
+    pub fn set_library(&mut self, entries: &[crate::bib::Entry]) {
+        self.library.clear();
+        let project: HashSet<&str> = self.cites.iter().map(|c| c.0.as_str()).collect();
+        let mut search = Vec::new();
+        for e in entries {
+            if project.contains(e.key.as_str()) {
+                continue;
+            }
+            let who = e.authors_short();
+            let what = match (who.is_empty(), e.year().is_empty()) {
+                (false, false) => format!("{who} {} · {}", e.year(), e.title()),
+                (false, true) => format!("{who} · {}", e.title()),
+                _ => e.title(),
+            };
+            self.library
+                .push((e.key.clone(), format!("library · {what}")));
+            search.push((e.key.clone(), e.haystack()));
+        }
+        // Only the project's own entries keep their search text.
+        let project_keys: HashSet<String> = self.cites.iter().map(|c| c.0.clone()).collect();
+        self.cite_search.retain(|k, _| project_keys.contains(k));
+        self.cite_search.extend(search);
     }
 }
 
@@ -202,7 +209,7 @@ fn is_letter(c: char) -> bool {
 }
 
 /// A line without its `%` comment.
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
     let mut backslashes = 0;
     for &(i, c) in &chars {
@@ -418,8 +425,9 @@ fn arg_context(before: &[char]) -> Option<Context> {
         start += 1;
     }
     let prefix: String = before[start..].iter().collect();
-    // Keys and paths never contain spaces.
-    if prefix.contains(' ') {
+    // Keys and paths never contain spaces (citations may: `\cite{knuth
+    // 1984` searches the references for both words).
+    if prefix.contains(' ') && kind != Kind::Cite {
         return None;
     }
     Some(Context {
@@ -760,6 +768,11 @@ pub fn candidates(ctx: &Context, buf: &Buffer, cursor_line: usize, ix: &ProjectI
             for (k, title) in &ix.cites {
                 pool.push((k.clone(), title.clone(), false, 0));
             }
+            // The library's references come after the project's (choosing
+            // one copies it into the project).
+            for (k, what) in &ix.library {
+                pool.push((k.clone(), what.clone(), false, 1));
+            }
             // `\bibitem{key}` in a thebibliography environment.
             for l in 0..buf.line_count() {
                 for k in args_of(&buf.line_string(l), "bibitem") {
@@ -858,7 +871,15 @@ pub fn candidates(ctx: &Context, buf: &Buffer, cursor_line: usize, ix: &ProjectI
         if !seen.insert(text.clone()) {
             continue;
         }
-        let Some(class) = match_class(&text, &ctx.prefix) else {
+        // `\cite{knuth 1984` also finds references by author, title, year.
+        let by_content = || {
+            (ctx.kind == Kind::Cite && ctx.prefix.trim().chars().count() >= 2)
+                .then(|| ix.cite_search.get(&text))
+                .flatten()
+                .filter(|h| crate::bib::matches(h, &ctx.prefix))
+                .map(|_| 3)
+        };
+        let Some(class) = match_class(&text, &ctx.prefix).or_else(by_content) else {
             continue;
         };
         scored.push((class, rank, Item { text, detail, arg }));
@@ -946,6 +967,37 @@ mod tests {
                 ("lamport94".to_string(), "book".to_string())
             ]
         );
+    }
+
+    #[test]
+    fn citations_come_from_the_project_and_the_library() {
+        let mut ix = ProjectIndex::default();
+        ix.add_bib("@article{knuth84, author={Knuth, Donald E.}, title={Literate Programming}, year={1984}}");
+        let lib = crate::bib::parse(
+            "@book{knuth84, title={Dup}}\n@book{goedel31, author={G{\\\"o}del, Kurt}, title={On Formally Undecidable Propositions}, year={1931}}",
+        );
+        let lib: Vec<_> = lib.entries.into_iter().map(|l| l.entry).collect();
+        ix.set_library(&lib);
+        // The project's knuth84 is not offered a second time.
+        assert_eq!(ix.library.len(), 1);
+        assert_eq!(
+            ix.library[0].1,
+            "library · Gödel 1931 · On Formally Undecidable Propositions"
+        );
+        let buf = Buffer::from_str("");
+        let items = candidates(&ctx("\\cite{").unwrap(), &buf, 0, &ix);
+        assert_eq!(texts(&items), ["knuth84", "goedel31"]);
+        assert_eq!(items[0].detail, "Literate Programming");
+        // By author, title words or year, accents or not.
+        for q in ["godel", "undecidable 1931", "Gödel"] {
+            let items = candidates(&ctx(&format!("\\cite{{{q}")).unwrap(), &buf, 0, &ix);
+            assert_eq!(texts(&items), ["goedel31"], "{q}");
+        }
+        let items = candidates(&ctx("\\citep{a, literate").unwrap(), &buf, 0, &ix);
+        assert_eq!(texts(&items), ["knuth84"]);
+        // One letter is not a search.
+        let items = candidates(&ctx("\\cite{d").unwrap(), &buf, 0, &ix);
+        assert!(items.is_empty(), "{:?}", texts(&items));
     }
 
     #[test]

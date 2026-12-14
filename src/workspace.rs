@@ -17,6 +17,7 @@ use crate::editor::vim::{Effect, Mode, Vim};
 use crate::git::{self, Commit, RefName, Refs, Signature};
 use crate::pdf::{PdfAction, PdfViewer, Tint};
 use crate::project::Project;
+use crate::refs_view::{self, ProjectBib, ProjectEntry};
 use crate::theme::Colors;
 use crate::util;
 
@@ -210,6 +211,13 @@ pub struct Workspace {
     stats_key: Option<u64>,
     stats_at: Option<Instant>,
     has_zenity: bool,
+    /// The reference manager window is open.
+    refs_open: bool,
+    /// The project's bibliography as the reference manager shows it, and
+    /// when it was read.
+    refs_bib: Option<(Instant, ProjectBib)>,
+    /// The library (generation, offered or not) given to the completion index.
+    index_library: Option<(u64, bool)>,
 }
 
 fn scan(dir: &Path, rel: &Path) -> Vec<Node> {
@@ -384,6 +392,9 @@ impl Workspace {
             stats_key: None,
             stats_at: None,
             has_zenity: Path::new("/usr/bin/zenity").exists(),
+            refs_open: false,
+            refs_bib: None,
+            index_library: None,
             project,
         };
         ws.apply_settings(settings, colors);
@@ -786,6 +797,7 @@ impl Workspace {
         match rx.try_recv() {
             Ok(ix) => {
                 self.vim.index = std::rc::Rc::new(ix);
+                self.index_library = None;
                 self.index_rx = None;
                 if std::mem::take(&mut self.index_stale) {
                     self.refresh_index();
@@ -1238,6 +1250,7 @@ impl Workspace {
         self.poll_refs(&ctx, sh);
         self.poll_history();
         self.poll_index(&ctx);
+        self.sync_library_index(sh);
         self.poll_spell(&ctx, &sh.settings.spell_dict);
         if sh.settings.show_word_count {
             self.update_stats(&ctx);
@@ -1264,7 +1277,7 @@ impl Workspace {
 
         // Global shortcuts (taken before the editor sees them).
         if self.modal.is_none() && !self.git_manager {
-            let (format, save, build) = ctx.input_mut(|i| {
+            let (format, save, build, refs) = ctx.input_mut(|i| {
                 (
                     i.consume_key(
                         egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1272,8 +1285,19 @@ impl Workspace {
                     ),
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::S),
                     i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter),
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::R,
+                    ),
                 )
             });
+            if refs {
+                if self.refs_open {
+                    self.close_refs();
+                } else {
+                    self.open_refs(sh);
+                }
+            }
             if format {
                 self.format_current(sh, true);
             }
@@ -1423,6 +1447,17 @@ impl Workspace {
                     })
                     .response
                     .on_hover_text(format!("Layout: {}", layout.label()));
+                    if ui
+                        .selectable_label(self.refs_open, pick("📖 References", "📖"))
+                        .on_hover_text("Cite and manage references (Ctrl+Shift+R, :Refs)")
+                        .clicked()
+                    {
+                        if self.refs_open {
+                            self.close_refs();
+                        } else {
+                            self.open_refs(sh);
+                        }
+                    }
                     let hist = ui
                         .selectable_label(
                             self.right == RightPane::History,
@@ -1655,7 +1690,10 @@ impl Workspace {
         // ---------------------------------------------------------------- editor
         if !pdf_only {
             egui::CentralPanel::no_frame().show(ui, |ui| {
-            let active = self.modal.is_none() && !self.git_manager && !*sh.show_settings;
+            let active = self.modal.is_none()
+                && !self.git_manager
+                && !*sh.show_settings
+                && !self.refs_open;
             let font = sh.settings.editor_font_size;
             let cur = self.current.clone();
             let mut effects = Vec::new();
@@ -1804,6 +1842,17 @@ impl Workspace {
                             .vim
                             .set_message(format!("E499: Invalid file name: {name}"), true),
                     },
+                    Effect::References => self.open_refs(sh),
+                    Effect::CiteFromLibrary(key) => {
+                        match self.add_to_project(std::slice::from_ref(&key), sh.library) {
+                            Ok((file, added)) if !added.is_empty() => self.vim.set_message(
+                                format!("Added {key} from your library to {}", file.display()),
+                                false,
+                            ),
+                            Ok(_) => {}
+                            Err(e) => self.vim.set_message(e, true),
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1845,6 +1894,9 @@ impl Workspace {
 
         if self.git_manager && self.modal.is_none() {
             self.git_manager_ui(&ctx, sh, &c);
+        }
+        if self.refs_open && self.modal.is_none() {
+            self.refs_window(&ctx, sh, &c);
         }
         self.modals(&ctx, sh, &c);
         if matches!(action, WsAction::Home) {
@@ -2548,6 +2600,516 @@ impl Workspace {
     }
 
     /// The "Branches & tags" window.
+    // ------------------------------------------------------------ references
+
+    /// Give the completion index the library's references (for `\cite{`).
+    fn sync_library_index(&mut self, sh: &Shared) {
+        let want = (sh.library.generation(), sh.settings.cite_from_library);
+        if self.index_library == Some(want) {
+            return;
+        }
+        let mut ix = (*self.vim.index).clone();
+        ix.set_library(if want.1 { &sh.library.entries } else { &[] });
+        self.vim.index = std::rc::Rc::new(ix);
+        self.index_library = Some(want);
+    }
+
+    fn open_refs(&mut self, sh: &mut Shared) {
+        self.vim.close_completion();
+        self.refs_open = true;
+        self.refs_bib = None;
+        sh.refs.opened(true);
+    }
+
+    fn close_refs(&mut self) {
+        self.refs_open = false;
+        self.view.focus();
+    }
+
+    /// The text of a project file: the editor's version when it is open.
+    fn file_text(&self, rel: &Path) -> Option<String> {
+        match self.docs.get(rel) {
+            Some(Doc::Text { buf, .. }) => Some(buf.to_string()),
+            Some(_) => None,
+            None => {
+                let p = self.files.join(rel);
+                if std::fs::metadata(&p).ok()?.len() > 8 * 1024 * 1024 {
+                    return None;
+                }
+                std::fs::read(&p)
+                    .ok()
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+            }
+        }
+    }
+
+    /// The folder the main file is in: TeX looks for `.bib` files there.
+    fn main_dir(&self) -> PathBuf {
+        Path::new(&self.project.meta.main_file)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    }
+
+    /// What the reference manager shows of the project: its `.bib` entries,
+    /// where new ones go, and the citations that have no entry.
+    fn project_bib(&self) -> ProjectBib {
+        use regex::Regex;
+        use std::sync::LazyLock;
+        static CITE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\\[A-Za-z]*cite[A-Za-z]*\*?\s*(?:\[[^\]]*\]\s*){0,2}\{([^}]*)\}").unwrap()
+        });
+        static BIBITEM: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\\bibitem\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}").unwrap());
+        static BIBLIOGRAPHY: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"\\bibliography\s*\{([^}]*)\}").unwrap());
+        static ADDBIB: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\\(?:addbibresource|addglobalbib)\s*(?:\[[^\]]*\])?\s*\{([^}]*)\}")
+                .unwrap()
+        });
+        static BIBLATEX: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\\usepackage\s*(?:\[[^\]]*\])?\s*\{[^}]*\bbiblatex\b|\\printbibliography")
+                .unwrap()
+        });
+        let main_dir = self.main_dir();
+        let mut out = ProjectBib {
+            main_file: self.project.meta.main_file.clone(),
+            ..Default::default()
+        };
+        let ext = |p: &Path| {
+            p.extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default()
+        };
+        let mut bibs: Vec<&PathBuf> = self.tree_files.iter().filter(|f| ext(f) == "bib").collect();
+        bibs.sort();
+        let mut cited: Vec<String> = Vec::new();
+        let mut items = HashSet::new();
+        let mut loaded: Vec<PathBuf> = Vec::new();
+        for tex in self
+            .tree_files
+            .iter()
+            .filter(|f| matches!(ext(f).as_str(), "tex" | "ltx"))
+        {
+            let Some(text) = self.file_text(tex) else {
+                continue;
+            };
+            for line in text.lines() {
+                let code = crate::editor::complete::strip_comment(line);
+                if !code.contains('\\') {
+                    continue;
+                }
+                for m in CITE.captures_iter(code) {
+                    for k in m[1].split(',').map(str::trim) {
+                        if !k.is_empty() && k != "*" && !cited.iter().any(|c| c == k) {
+                            cited.push(k.to_string());
+                        }
+                    }
+                }
+                for m in BIBITEM.captures_iter(code) {
+                    items.insert(m[1].trim().to_string());
+                }
+                for m in BIBLIOGRAPHY
+                    .captures_iter(code)
+                    .chain(ADDBIB.captures_iter(code))
+                {
+                    for name in m[1].split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                        let name = name.trim_start_matches("./");
+                        let mut p = main_dir.join(name);
+                        if p.extension().is_none() {
+                            p.set_extension("bib");
+                        }
+                        if !loaded.contains(&p) {
+                            loaded.push(p);
+                        }
+                    }
+                }
+                if BIBLATEX.is_match(code) {
+                    out.biblatex = true;
+                }
+            }
+        }
+        out.loads_bib = !loaded.is_empty();
+        out.target = loaded
+            .first()
+            .cloned()
+            .or_else(|| {
+                bibs.iter()
+                    .find(|b| b.file_name().is_some_and(|n| n == "references.bib"))
+                    .or(bibs.first())
+                    .map(|b| (*b).clone())
+            })
+            .unwrap_or_else(|| main_dir.join("references.bib"));
+        // The loaded files first, then the others.
+        let mut files: Vec<PathBuf> = loaded.clone();
+        for b in bibs {
+            if !files.contains(b) {
+                files.push(b.clone());
+            }
+        }
+        for f in files {
+            let Some(text) = self.file_text(&f) else {
+                continue;
+            };
+            let p = crate::bib::parse(&text);
+            for e in p.errors {
+                out.errors.push((f.clone(), e));
+            }
+            for l in p.entries {
+                out.entries.push(ProjectEntry {
+                    meta: refs_view::Meta::of(&l.entry),
+                    file: f.clone(),
+                    line: l.line,
+                    entry: l.entry,
+                });
+            }
+        }
+        let keys: HashSet<&str> = out.entries.iter().map(|e| e.entry.key.as_str()).collect();
+        out.missing = cited
+            .into_iter()
+            .filter(|k| !keys.contains(k.as_str()) && !items.contains(k))
+            .collect();
+        out.can_cite = self.current.as_ref().is_some_and(|c| {
+            is_tex_source(c) && matches!(self.docs.get(c), Some(Doc::Text { .. }))
+        });
+        out
+    }
+
+    /// Copy references from the library into the project's bibliography
+    /// (those it does not have yet). Returns the file and the keys added.
+    fn add_to_project(
+        &mut self,
+        keys: &[String],
+        lib: &crate::library::Library,
+    ) -> Result<(PathBuf, Vec<String>), String> {
+        let bib = self.project_bib();
+        let entries: Vec<&crate::bib::Entry> = keys
+            .iter()
+            .filter(|k| !bib.entries.iter().any(|e| &e.entry.key == *k))
+            .filter_map(|k| lib.get(k))
+            .collect();
+        let rel = bib.target.clone();
+        if entries.is_empty() {
+            return Ok((rel, Vec::new()));
+        }
+        let added: Vec<String> = entries.iter().map(|e| e.key.clone()).collect();
+        let body = crate::bib::write_all(entries.iter().copied());
+        let body = body.trim_end_matches('\n');
+        let cursor = if self.current.as_ref() == Some(&rel) {
+            self.vim.cursor
+        } else {
+            Pos::default()
+        };
+        match self.docs.get_mut(&rel) {
+            Some(doc @ Doc::Text { .. }) => {
+                if let Doc::Text { buf, eol, .. } = doc {
+                    buf.checkpoint(cursor);
+                    let last = buf.last_line();
+                    let end = Pos::new(last, buf.line_len(last));
+                    let empty = buf.line_count() == 1 && buf.line_len(0) == 0;
+                    let text = if empty {
+                        body.to_string()
+                    } else if buf.line_len(last) == 0 {
+                        format!("\n{body}")
+                    } else {
+                        format!("\n\n{body}")
+                    };
+                    buf.insert(end, &text);
+                    *eol = true;
+                }
+                Self::write_doc(&self.files, &rel, doc)?;
+            }
+            Some(_) => return Err(format!("{} is not a text file", rel.display())),
+            None => {
+                let path = self.files.join(&rel);
+                let old = match std::fs::read(&path) {
+                    Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => return Err(format!("Could not read {}: {e}", rel.display())),
+                };
+                let mut text = old.trim_end().to_string();
+                if !text.is_empty() {
+                    text.push_str("\n\n");
+                }
+                text.push_str(body);
+                text.push('\n');
+                util::write_atomic(&path, text.as_bytes())
+                    .map_err(|e| format!("Could not write {}: {e}", rel.display()))?;
+            }
+        }
+        self.refs_bib = None;
+        self.rescan();
+        self.refresh_index();
+        Ok((rel, added))
+    }
+
+    /// Insert a citation of `keys` at the cursor of the open TeX file. In a
+    /// `\cite{...}` already, the keys are added to it.
+    fn insert_citation(&mut self, keys: &[String], cmd: &str) -> Result<String, String> {
+        use crate::editor::complete::{self, Kind};
+        let Some(cur) = self.current.clone() else {
+            return Err("Open a .tex file in the editor to cite at its cursor".into());
+        };
+        if !is_tex_source(&cur) {
+            return Err(format!(
+                "{} is not a TeX file: open the .tex file to cite in",
+                cur.display()
+            ));
+        }
+        let insert_mode = matches!(self.vim.mode(), Mode::Insert);
+        let Some(Doc::Text { buf, .. }) = self.docs.get_mut(&cur) else {
+            return Err("Open a .tex file in the editor to cite at its cursor".into());
+        };
+        let c0 = buf.clamp(self.vim.cursor, true);
+        let line: Vec<char> = buf.line(c0.line).to_vec();
+        // In Normal mode the citation goes after the character under the
+        // cursor, like `a` and `p`.
+        let mut col = c0.col.min(line.len());
+        if !insert_mode && col < line.len() {
+            col += 1;
+        }
+        let (at, text, cited) = match complete::context(&line, col) {
+            Some(ctx) if ctx.kind == Kind::Cite => {
+                // The keys of this \cite{...}, to leave out those it has.
+                let open = line[..ctx.start]
+                    .iter()
+                    .rposition(|c| *c == '{')
+                    .unwrap_or(0);
+                let close = line[col..]
+                    .iter()
+                    .position(|c| *c == '}')
+                    .map_or(line.len(), |p| col + p);
+                let arg: String = line[open + 1..close].iter().collect();
+                let have: Vec<&str> = arg.split(',').map(str::trim).collect();
+                let new: Vec<&String> = keys
+                    .iter()
+                    .filter(|k| !have.contains(&k.as_str()))
+                    .collect();
+                if new.is_empty() {
+                    return Ok(format!("Already cited here: {}", keys.join(", ")));
+                }
+                let list = new.iter().map(|k| k.as_str()).collect::<Vec<_>>().join(",");
+                // After the key the cursor is in or on, or in an empty slot.
+                let mut end = col;
+                while end < close && !matches!(line[end], ',' | '}') {
+                    end += 1;
+                }
+                let token: String = line[ctx.start..end].iter().collect();
+                if token.trim().is_empty() {
+                    (col, list, new.len())
+                } else {
+                    // Past trailing spaces of the key.
+                    let mut e = end;
+                    while e > ctx.start && line[e - 1] == ' ' {
+                        e -= 1;
+                    }
+                    (e, format!(",{list}"), new.len())
+                }
+            }
+            _ => (col, format!("\\{cmd}{{{}}}", keys.join(",")), keys.len()),
+        };
+        buf.checkpoint(self.vim.cursor);
+        let end = buf.insert(Pos::new(c0.line, at), &text);
+        self.vim.close_completion();
+        self.vim.cursor = if insert_mode {
+            end
+        } else {
+            Pos::new(end.line, end.col.saturating_sub(1))
+        };
+        let _ = cited;
+        Ok(format!("Cited {}", keys.join(", ")))
+    }
+
+    /// Make the main file load the bibliography: `\bibliography` (BibTeX)
+    /// or `\addbibresource` and `\printbibliography` (biblatex).
+    fn load_bibliography(&mut self) -> Result<String, String> {
+        let bib = self.project_bib();
+        let main = PathBuf::from(&self.project.meta.main_file);
+        let text = self
+            .file_text(&main)
+            .ok_or_else(|| format!("Could not read {}", main.display()))?;
+        let lines: Vec<String> = text.lines().map(str::to_string).collect();
+        let find = |needle: &str| {
+            lines
+                .iter()
+                .position(|l| crate::editor::complete::strip_comment(l).contains(needle))
+        };
+        let end_doc = find("\\end{document}");
+        let main_dir = self.main_dir();
+        // The path TeX is given: relative to the main file's folder.
+        let target = bib.target.clone();
+        let rel_target = target
+            .strip_prefix(&main_dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| target.clone());
+        let shown = rel_target.to_string_lossy().replace('\\', "/");
+        let mut inserts: Vec<(usize, Vec<String>)> = Vec::new();
+        let what;
+        if bib.biblatex {
+            let pkg = lines.iter().position(|l| {
+                let code = crate::editor::complete::strip_comment(l);
+                code.contains("\\usepackage") && code.contains("biblatex")
+            });
+            let at = pkg
+                .map(|p| p + 1)
+                .or_else(|| find("\\begin{document}"))
+                .unwrap_or(0);
+            inserts.push((at, vec![format!("\\addbibresource{{{shown}}}")]));
+            if find("\\printbibliography").is_none() {
+                inserts.push((
+                    end_doc.unwrap_or(lines.len()),
+                    vec!["\\printbibliography".to_string()],
+                ));
+            }
+            what = format!("\\addbibresource{{{shown}}}");
+        } else {
+            let stem = shown.strip_suffix(".bib").unwrap_or(&shown).to_string();
+            let mut add = Vec::new();
+            if find("\\bibliographystyle").is_none() {
+                add.push("\\bibliographystyle{plain}".to_string());
+            }
+            add.push(format!("\\bibliography{{{stem}}}"));
+            inserts.push((end_doc.unwrap_or(lines.len()), add));
+            what = format!("\\bibliography{{{stem}}}");
+        }
+        // Later lines first, so earlier line numbers stay right.
+        inserts.sort_by(|a, b| b.0.cmp(&a.0));
+        let added: usize = inserts.iter().map(|i| i.1.len()).sum();
+        let first_at = inserts.iter().map(|i| i.0).min().unwrap_or(0);
+        match self.docs.get_mut(&main) {
+            Some(doc @ Doc::Text { .. }) => {
+                if let Doc::Text { buf, .. } = doc {
+                    buf.checkpoint(self.vim.cursor);
+                    for (at, ls) in &inserts {
+                        let at = (*at).min(buf.line_count());
+                        buf.insert_lines(at, ls);
+                    }
+                }
+                Self::write_doc(&self.files, &main, doc)?;
+                if self.current.as_ref() == Some(&main) && self.vim.cursor.line >= first_at {
+                    self.vim.cursor.line += added;
+                }
+            }
+            Some(_) => return Err(format!("{} is not a text file", main.display())),
+            None => {
+                let mut ls = lines.clone();
+                for (at, add) in &inserts {
+                    let at = (*at).min(ls.len());
+                    for (i, l) in add.iter().enumerate() {
+                        ls.insert(at + i, l.clone());
+                    }
+                }
+                let mut out = ls.join("\n");
+                if text.ends_with('\n') || text.is_empty() {
+                    out.push('\n');
+                }
+                util::write_atomic(&self.files.join(&main), out.as_bytes())
+                    .map_err(|e| format!("Could not write {}: {e}", main.display()))?;
+            }
+        }
+        // BibTeX stops at a missing database file: make an empty one.
+        let tpath = self.files.join(&target);
+        if !tpath.exists() && !self.docs.contains_key(&target) {
+            if let Some(parent) = tpath.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = util::write_atomic(&tpath, b"");
+            self.rescan();
+        }
+        self.refs_bib = None;
+        self.refresh_index();
+        Ok(format!("Added {what} to {}", main.display()))
+    }
+
+    fn refs_window(&mut self, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
+        // Read again every second, so edits in the editor show up.
+        let stale = self
+            .refs_bib
+            .as_ref()
+            .is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(1000));
+        if stale {
+            self.refs_bib = Some((Instant::now(), self.project_bib()));
+        }
+        ctx.request_repaint_after(Duration::from_millis(1000));
+        let screen = ctx.content_rect();
+        let size = egui::vec2(
+            (screen.width() - 60.0).clamp(560.0, 1180.0),
+            (screen.height() - 90.0).clamp(380.0, 720.0),
+        );
+        let mut open = true;
+        let mut actions = Vec::new();
+        {
+            let bib = &self.refs_bib.as_ref().unwrap().1;
+            egui::Window::new(RichText::new("📖  References").strong())
+                .id(egui::Id::unique("refs-window"))
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .fixed_size(size)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    actions = refs_view::show(ui, c, sh.settings, sh.library, sh.refs, Some(bib));
+                });
+        }
+        if !sh.refs.wants_escape()
+            && !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
+        for a in actions {
+            match a {
+                refs_view::Action::Cite(keys) => {
+                    if let Err(e) = self.add_to_project(&keys, sh.library) {
+                        sh.refs.set_status(e, true);
+                        continue;
+                    }
+                    match self.insert_citation(&keys, &sh.settings.cite_command) {
+                        Ok(msg) => {
+                            self.vim.set_message(msg, false);
+                            self.last_edit = Some(Instant::now());
+                            if sh.settings.auto_compile {
+                                self.compile_due =
+                                    Some(Instant::now() + Duration::from_millis(1500));
+                            }
+                            open = false;
+                        }
+                        Err(e) => sh.refs.set_status(e, true),
+                    }
+                }
+                refs_view::Action::AddToProject(keys) => {
+                    match self.add_to_project(&keys, sh.library) {
+                        Ok((file, added)) => sh.refs.set_status(
+                            match added.len() {
+                                0 => format!("{} has them already", file.display()),
+                                1 => format!("Added {} to {}", added[0], file.display()),
+                                n => format!("Added {n} references to {}", file.display()),
+                            },
+                            false,
+                        ),
+                        Err(e) => sh.refs.set_status(e, true),
+                    }
+                }
+                refs_view::Action::Open(file, line) => {
+                    open = false;
+                    self.open_file(ctx, &file, Some(line + 1));
+                }
+                refs_view::Action::LoadBibliography => match self.load_bibliography() {
+                    Ok(msg) => {
+                        sh.refs.set_status(msg, false);
+                        if sh.settings.auto_compile {
+                            self.compile_due = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                    }
+                    Err(e) => sh.refs.set_status(e, true),
+                },
+            }
+        }
+        if !open {
+            self.close_refs();
+        }
+    }
+
     fn git_manager_ui(&mut self, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
         enum Act {
             Switch(String),
@@ -3366,6 +3928,187 @@ mod tests {
             panic!("no text file open")
         };
         buf.clamp(Pos::new(line, 1), false)
+    }
+
+    fn library(dir: &Path, bib: &str) -> crate::library::Library {
+        std::fs::write(dir.join("library.bib"), bib).unwrap();
+        crate::library::Library::load(dir.join("library.bib"))
+    }
+
+    fn text_of(ws: &Workspace, rel: &str) -> String {
+        ws.file_text(Path::new(rel)).unwrap()
+    }
+
+    #[test]
+    fn reference_manager_reads_adds_and_cites() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::project::Store::open(d.path().join("store")).unwrap();
+        let p = store.create("Paper", "builtin-article").unwrap();
+        let ctx = egui::Context::default();
+        let s = Settings {
+            autocommit: false,
+            ..Default::default()
+        };
+        let lib = library(
+            d.path(),
+            "@article{lamport1986latex, author={Leslie Lamport}, title={LaTeX}, year={1986}}\n\
+             @book{knuth1984, author={Donald E. Knuth}, title={Other}, year={1984}}\n",
+        );
+        let mut ws = open_ws(&ctx, &p, &s);
+        ws.rescan();
+
+        // The article template cites knuth1984, which references.bib has.
+        let b = ws.project_bib();
+        assert!(b.loads_bib && !b.biblatex);
+        assert_eq!(b.target, PathBuf::from("references.bib"));
+        assert_eq!(b.entries.len(), 1);
+        assert_eq!(b.entries[0].entry.key, "knuth1984");
+        assert!(b.missing.is_empty(), "{:?}", b.missing);
+        assert!(b.can_cite);
+
+        // A citation with no entry is noticed, then copied from the library.
+        let main = PathBuf::from("main.tex");
+        let Some(Doc::Text { buf, .. }) = ws.docs.get_mut(&main) else {
+            panic!()
+        };
+        let end = buf.last_line();
+        buf.insert_lines(
+            end,
+            &["See \\citep[p.~2]{lamport1986latex, nobody}.".to_string()],
+        );
+        let b = ws.project_bib();
+        assert_eq!(b.missing, ["lamport1986latex", "nobody"]);
+        let (file, added) = ws
+            .add_to_project(
+                &[
+                    "lamport1986latex".into(),
+                    "knuth1984".into(),
+                    "nobody".into(),
+                ],
+                &lib,
+            )
+            .unwrap();
+        assert_eq!(file, PathBuf::from("references.bib"));
+        assert_eq!(
+            added,
+            ["lamport1986latex"],
+            "knuth1984 is there already, nobody is nowhere"
+        );
+        let bibtext = std::fs::read_to_string(ws.files.join("references.bib")).unwrap();
+        assert!(
+            bibtext.contains("}\n\n@article{lamport1986latex,\n"),
+            "{bibtext}"
+        );
+        assert!(bibtext.ends_with("}\n"));
+        assert_eq!(ws.project_bib().missing, ["nobody"]);
+        // Adding again changes nothing.
+        let (_, added) = ws
+            .add_to_project(&["lamport1986latex".into()], &lib)
+            .unwrap();
+        assert!(added.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(ws.files.join("references.bib")).unwrap(),
+            bibtext
+        );
+
+        // Citing at the cursor, in Normal mode after the character under it.
+        let Some(Doc::Text { buf, .. }) = ws.docs.get_mut(&main) else {
+            panic!()
+        };
+        buf.insert_lines(0, &["As shown".to_string()]);
+        ws.vim.cursor = Pos::new(0, 7);
+        assert_eq!(
+            ws.insert_citation(&["a".into(), "b".into()], "citep")
+                .unwrap(),
+            "Cited a, b"
+        );
+        assert_eq!(
+            text_of(&ws, "main.tex").lines().next().unwrap(),
+            "As shown\\citep{a,b}"
+        );
+        assert_eq!(ws.vim.cursor, Pos::new(0, 18), "on the closing brace");
+        // Inside a \cite{...}: added to it, once.
+        ws.vim.cursor = Pos::new(0, 16);
+        ws.insert_citation(&["c".into(), "a".into()], "cite")
+            .unwrap();
+        assert_eq!(
+            text_of(&ws, "main.tex").lines().next().unwrap(),
+            "As shown\\citep{a,b,c}"
+        );
+        assert_eq!(
+            ws.insert_citation(&["b".into()], "cite").unwrap(),
+            "Already cited here: b"
+        );
+        // Undo takes the citation away in one step.
+        let cur = ws.vim.cursor;
+        let Some(Doc::Text { buf, .. }) = ws.docs.get_mut(&main) else {
+            panic!()
+        };
+        buf.undo(cur);
+        assert_eq!(buf.line_string(0), "As shown\\citep{a,b}");
+
+        // Not in a .tex file.
+        ws.open_file(&ctx, Path::new("references.bib"), None);
+        assert!(ws.project_bib().can_cite == false);
+        assert!(ws.insert_citation(&["a".into()], "cite").is_err());
+    }
+
+    #[test]
+    fn reference_manager_loads_the_bibliography() {
+        let d = tempfile::tempdir().unwrap();
+        let store = crate::project::Store::open(d.path().join("store")).unwrap();
+        let ctx = egui::Context::default();
+        let s = Settings {
+            autocommit: false,
+            ..Default::default()
+        };
+        // BibTeX, in a project that has no .bib file yet.
+        let p = store.create("Blank", "builtin-blank").unwrap();
+        let mut ws = open_ws(&ctx, &p, &s);
+        ws.rescan();
+        let b = ws.project_bib();
+        assert!(!b.loads_bib);
+        assert_eq!(b.target, PathBuf::from("references.bib"));
+        assert_eq!(
+            ws.load_bibliography().unwrap(),
+            "Added \\bibliography{references} to main.tex"
+        );
+        let t = text_of(&ws, "main.tex");
+        assert!(
+            t.contains("Start writing here.\n\n\\bibliographystyle{plain}\n\\bibliography{references}\n\\end{document}"),
+            "{t}"
+        );
+        assert!(ws.files.join("references.bib").is_file());
+        assert!(ws.project_bib().loads_bib);
+        // The main file on disk too (it was saved).
+        assert_eq!(
+            std::fs::read_to_string(ws.files.join("main.tex"))
+                .unwrap()
+                .trim_end(),
+            t.trim_end()
+        );
+
+        // biblatex.
+        let p = store.create("Bl", "builtin-blank").unwrap();
+        let mut ws = open_ws(&ctx, &p, &s);
+        let main = PathBuf::from("main.tex");
+        let Some(Doc::Text { buf, .. }) = ws.docs.get_mut(&main) else {
+            panic!()
+        };
+        buf.insert_lines(3, &["\\usepackage[style=authoryear]{biblatex}".to_string()]);
+        std::fs::write(ws.files.join("refs.bib"), "@book{a, title={A}}\n").unwrap();
+        ws.rescan();
+        let b = ws.project_bib();
+        assert!(b.biblatex && !b.loads_bib);
+        assert_eq!(b.target, PathBuf::from("refs.bib"));
+        ws.load_bibliography().unwrap();
+        let t = text_of(&ws, "main.tex");
+        assert!(
+            t.contains("{biblatex}\n\\addbibresource{refs.bib}\n"),
+            "{t}"
+        );
+        assert!(t.contains("\\printbibliography\n\\end{document}"), "{t}");
+        assert!(ws.project_bib().loads_bib);
     }
 
     #[test]

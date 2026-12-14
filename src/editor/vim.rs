@@ -99,6 +99,11 @@ pub enum Effect {
     Clipboard(String),
     ScrollCursor(ScrollTo),
     ScrollLines(i64),
+    /// `:Refs`: open the reference manager.
+    References,
+    /// A reference from the library was cited by completion: copy it into
+    /// the project's bibliography.
+    CiteFromLibrary(String),
 }
 
 #[derive(Clone, Debug)]
@@ -3921,6 +3926,12 @@ impl Vim {
         };
         let line = buf.line(c.line).to_vec();
         let name = item.text.clone();
+        if menu.kind == CompKind::Cite
+            && !self.index.cites.iter().any(|(k, _)| *k == name)
+            && self.index.library.iter().any(|(k, _)| *k == name)
+        {
+            self.effects.push(Effect::CiteFromLibrary(name.clone()));
+        }
         let mut before = name.clone();
         let mut after = String::new();
         // Also replace the rest of the word after the cursor.
@@ -4327,6 +4338,9 @@ impl Vim {
                 }
                 _ => self.format_and_report(buf),
             },
+            "Refs" | "refs" | "References" | "references" | "Bib" | "bib" | "Cite" | "cite" => {
+                self.effects.push(Effect::References)
+            }
             "layout" | "Layout" => self
                 .effects
                 .push(Effect::Layout(arg_nobang.trim().to_string())),
@@ -5057,6 +5071,31 @@ mod tests {
         assert_eq!(t.clip.as_deref(), Some("a\nc"));
         t.keys("G$p");
         assert_eq!(t.text(), "ab\ncd\nefa\n  c");
+    }
+
+    #[test]
+    fn citing_a_library_reference_copies_it_into_the_project() {
+        let mut ix = ProjectIndex::default();
+        ix.add_bib("@book{knuth84, author={Knuth, Donald}, title={The TeXbook}, year=1984}");
+        let lib = crate::bib::parse(
+            "@book{lamport1994latex, author={Lamport, Leslie}, title={LaTeX}, year={1994}}\n\
+             @book{knuth84, author={Knuth, Donald}, title={The TeXbook}, year={1984}}",
+        );
+        let lib: Vec<_> = lib.entries.into_iter().map(|l| l.entry).collect();
+        ix.set_library(&lib);
+        let mut t = T::new("");
+        t.v.index = std::rc::Rc::new(ix);
+        // Found by the author's name; the key replaces what was typed.
+        let fx = t.keys("i\\cite{leslie<Tab><Esc>");
+        assert_eq!(t.text(), "\\cite{lamport1994latex}");
+        assert_eq!(fx, vec![Effect::CiteFromLibrary("lamport1994latex".into())]);
+        // A key the project has already is not copied again.
+        let mut t2 = T::new("");
+        t2.v.index = t.v.index.clone();
+        let fx = t2.keys("i\\cite{knuth<Tab><Esc>");
+        assert_eq!(t2.text(), "\\cite{knuth84}");
+        assert!(fx.is_empty(), "{fx:?}");
+        assert_eq!(t2.keys(":Refs<CR>"), vec![Effect::References]);
     }
 
     /// Type `text` in insert mode at the end of the buffer with a

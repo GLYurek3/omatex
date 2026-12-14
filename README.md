@@ -45,6 +45,7 @@ omatex --list          print all projects
 | Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project, through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
 | Layout | The **Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; use the Layout menu or double-click the PDF to get back. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
+| References | **📖 References**, `Ctrl+Shift+R` or `:Refs` opens the citation manager: cite from your library at the cursor, with the reference copied into the project's `.bib`. See [References and citations](#references-and-citations). |
 | Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
 | Breaking lines while typing | Turn on **Break lines while typing** in Settings → **Editor** and set the **Line width** (80 characters by default; a faint guide marks it). When typing in insert mode goes past it, the line breaks at the last space that fits, and the word you are typing comes down with the cursor, along with anything after it on the line. The new line keeps the indentation, and a `%` comment goes on as a comment (`\%` is not a comment). A word longer than the line goes on a line of its own. `u` undoes the breaks together with the typing. `:set tw=N` changes the width until you leave the project, and `:set tw=0` turns it off. |
 | Word count | Turn on **Show word count, headers and math** in Settings → **Editor**. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
@@ -80,6 +81,7 @@ The editor uses its own Vim engine. It supports:
   - `:e file` opens or creates a file.
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
+  - `:Refs` (also `:refs`, `:Cite`, `:Bib`) opens the citation manager.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
   - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, `sw=N` and `tw=N` (break lines past column N while typing; 0 is off).
 - **Clipboard:**
@@ -118,6 +120,21 @@ The button with the current branch's name at the top of History opens **Branches
 - **Tags** name a version, such as `submitted` or `v1.0`, with an optional message. Make one with **New tag** or **Tag this version** in History. **Show** selects the tagged version in History.
 - **Signing**: turn on **Sign commits and tags with GPG** in Settings → **History & signing**, then pick a key, or leave the key on git's `user.signingkey`. Every commit is then signed, including automatic ones, as are tags. History shows each version's signature. GPG may ask for your passphrase (through pinentry) when its cache runs out. If signing fails, the commit is not made and you see why.
 
+## References and citations
+
+OmaTeX keeps a **reference library** shared by all your projects, and cites from it the way Overleaf's reference manager does. Open it with **References** on the project list, or in a project with **📖 References**, `Ctrl+Shift+R` or `:Refs`.
+
+| | |
+|---|---|
+| Adding | Paste a DOI, an arXiv ID, an ISBN or a link to a paper (`doi.org`, `arxiv.org`) into the **Add** box and press Enter: the reference is looked up online and filled in. Paste BibTeX to add it as it is. **Import…** reads `.bib` and `.ris` files (from Zotero, Mendeley, JabRef, Google Scholar...). **✚ New** starts from a template for the type you pick. A reference the library already has (same DOI, or same title and year) is not added twice. |
+| Keys | New references get keys like `knuth1984literate` (first author, year, first title word), with `a`, `b`... added when one is taken. Pasted BibTeX keeps its own key. Edit a reference and empty its key to make a new one. |
+| Finding | Search by author, title, year, journal, key or DOI; every word must match. Sort by author, newest, recently added or title. |
+| Citing | Pick a reference and press **Cite** or Enter (double-click works too). `\cite{key}` goes in at the editor's cursor, and the reference is copied into the project's `.bib` if it is not there yet. In an existing `\cite{...}` the key is added to it. `Ctrl+click` and `Shift+click` pick several to cite at once. Settings → **References** chooses the command (`\cite`, `\citep`, `\citet`, `\parencite`, `\textcite`, `\autocite`, `\footcite`). |
+| This project | The **This project** tab lists the project's own `.bib` entries; **Show in editor** opens one at its line. The window warns about cited keys that have no reference (and adds those your library has), about `.bib` syntax errors, and when the main file does not load a bibliography yet, with a button that adds `\bibliography{...}` (or `\addbibresource` and `\printbibliography` with biblatex). |
+| Editing | **Edit** changes a library reference as BibTeX; the 🗑 button deletes it after asking. Projects keep their own copies, so neither changes a project's `.bib`. |
+
+Online lookups send only the identifier, to doi.org (Crossref and DataCite), arXiv or Open Library, using `curl`. Turn them off in Settings → **References**; pasting BibTeX and importing files work offline. The library is a plain BibTeX file (see [Where things live](#where-things-live)): you can also edit it in another program, and OmaTeX reloads it when it changes.
+
 ## Completion and brackets
 
 In insert mode, suggestions pop up by themselves as you type, and **Tab** and **Shift+Tab** move through them:
@@ -128,7 +145,7 @@ In insert mode, suggestions pop up by themselves as you type, and **Tab** and **
 | `\begin{` | About 230 environments, each labelled with its kind (list, float, table, math, matrix, theorem, beamer, drawing, code...), plus those defined in your project (`\newenvironment`, `\newtheorem`, `\newtcolorbox`, `\newlist`...). The matching `\end{...}` is added with the cursor inside, unless an `\end` is already waiting below. Lists start with `\item` (`\question`, `\task`, `\choice`... in exam and tasks lists); environments that need an argument, such as `tabular` or `minted`, put the cursor in it. |
 | `\end{` | The environment that is still open comes first. |
 | `\ref{`, `\eqref{`, `\cref{`... | Every `\label` in the project. |
-| `\cite{`, `\citep{`, `\parencite{`... | Keys from the project's `.bib` files, with their titles. After a comma it completes the next key. |
+| `\cite{`, `\citep{`, `\parencite{`... | Keys from the project's `.bib` files, with their titles, then those from your reference library. Type an author, a title word or a year to search them (`\cite{knuth 1984`). Picking a library reference copies it into the project's `.bib`. After a comma it completes the next key. |
 | `\input{`, `\include{`, `\includegraphics{`, `\bibliography{`... | Project files of the right type. |
 | `\usepackage{`, `\documentclass{` | Common packages and classes, and `.sty`/`.cls` files in the project. |
 | a word | Longer words from the open file. |
@@ -230,6 +247,7 @@ Right-click a tag, in the sidebar or on a project, to pick its color. The eight 
 ~/.local/share/omatex/projects/<id>/build/         latexmk output (PDF, logs, SyncTeX)
 ~/.local/share/omatex/templates/<id>/              your templates
 ~/.local/share/omatex/dictionary.txt               your spelling dictionary
+~/.local/share/omatex/library.bib                  your reference library (BibTeX)
 ~/.config/omatex/config.toml                       settings
 ```
 
@@ -239,7 +257,7 @@ Because the `files/` folders are plain git repositories, you can also use `git l
 
 ## Settings
 
-**⚙ Settings** (on the project list, or the gear in a project) has five pages: **Editor**, **Spelling & completion**, **Compiling & PDF**, **Projects** and **History & signing**. Each setting shows what it does under its name; switches turn things on and off, and settings that depend on another are dimmed while it is off. Changes apply and are saved at once. `Esc` closes the window.
+**⚙ Settings** (on the project list, or the gear in a project) has six pages: **Editor**, **Spelling & completion**, **Compiling & PDF**, **References**, **Projects** and **History & signing**. Each setting shows what it does under its name; switches turn things on and off, and settings that depend on another are dimmed while it is off. Changes apply and are saved at once. `Esc` closes the window.
 
 ## Omarchy integration
 

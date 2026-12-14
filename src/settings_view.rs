@@ -12,15 +12,17 @@ pub enum SettingsPage {
     Editor,
     Writing,
     Compiling,
+    References,
     Projects,
     History,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 5] = [
+    pub const ALL: [SettingsPage; 6] = [
         SettingsPage::Editor,
         SettingsPage::Writing,
         SettingsPage::Compiling,
+        SettingsPage::References,
         SettingsPage::Projects,
         SettingsPage::History,
     ];
@@ -30,6 +32,7 @@ impl SettingsPage {
             SettingsPage::Editor => "Editor",
             SettingsPage::Writing => "Spelling & completion",
             SettingsPage::Compiling => "Compiling & PDF",
+            SettingsPage::References => "References",
             SettingsPage::Projects => "Projects",
             SettingsPage::History => "History & signing",
         }
@@ -40,6 +43,7 @@ impl SettingsPage {
             SettingsPage::Editor => "✏",
             SettingsPage::Writing => "📚",
             SettingsPage::Compiling => "▶",
+            SettingsPage::References => "📖",
             SettingsPage::Projects => "🗀",
             SettingsPage::History => "🕓",
         }
