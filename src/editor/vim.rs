@@ -118,6 +118,8 @@ pub struct Opts {
     pub autocomplete: bool,
     /// Underline misspelled words (`:set spell`).
     pub spell: bool,
+    /// Typing past this column breaks the line (`:set tw=N`); 0 is off.
+    pub textwidth: usize,
 }
 
 impl Default for Opts {
@@ -133,6 +135,7 @@ impl Default for Opts {
             complete: true,
             autocomplete: true,
             spell: true,
+            textwidth: 0,
         }
     }
 }
@@ -3264,6 +3267,98 @@ impl Vim {
         }
     }
 
+    /// Typing went past `textwidth`: break the line at the last blank that
+    /// keeps it within the width (or, for a long word, the first blank), so
+    /// the word being typed moves down with the cursor. The new line keeps
+    /// the indentation, and a comment goes on as a comment.
+    fn auto_wrap(&mut self, buf: &mut Buffer) {
+        let tw = self.opts.textwidth;
+        // Each break moves the cursor left, so this ends; the bound is a
+        // safety net.
+        for _ in 0..256 {
+            let c = self.cursor;
+            if c.col <= tw {
+                return;
+            }
+            let line: Vec<char> = buf.line(c.line).to_vec();
+            let indent = line
+                .iter()
+                .take_while(|ch| **ch == ' ' || **ch == '\t')
+                .count();
+            let leading = self.comment_leader(&line, indent);
+            let text_start = indent + leading.as_ref().map_or(0, |l| l.chars().count());
+            // Runs of blanks before the cursor, after some text.
+            let mut runs = Vec::new();
+            let mut i = text_start;
+            while i < c.col {
+                if line[i].is_whitespace() {
+                    let rs = i;
+                    while i < c.col && line[i].is_whitespace() {
+                        i += 1;
+                    }
+                    if rs > text_start && i < c.col {
+                        runs.push((rs, i));
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            let Some(&(rs, re)) = runs
+                .iter()
+                .rev()
+                .find(|(rs, _)| *rs <= tw)
+                .or_else(|| runs.first())
+            else {
+                return;
+            };
+            // Breaking inside a comment at the end of the line: the new line
+            // must be a comment too.
+            let leader = match leading {
+                Some(l) => l,
+                None => match self.trailing_comment(&line, text_start) {
+                    Some(m) if m < rs => {
+                        format!("{} ", self.comment.as_deref().unwrap_or("%"))
+                    }
+                    _ => String::new(),
+                },
+            };
+            let prefix: String = line[..indent].iter().collect::<String>() + &leader;
+            buf.delete(Pos::new(c.line, rs), Pos::new(c.line, re));
+            buf.insert(Pos::new(c.line, rs), &format!("\n{prefix}"));
+            self.cursor = Pos::new(c.line + 1, prefix.chars().count() + (c.col - re));
+        }
+    }
+
+    /// The comment leader a line starts with after its indentation, such
+    /// as `% ` or `%% `, if the line is a comment.
+    fn comment_leader(&self, line: &[char], indent: usize) -> Option<String> {
+        let marker: Vec<char> = self.comment.as_deref()?.chars().collect();
+        let starts = |at: usize| line.get(at..at + marker.len()) == Some(&marker[..]);
+        if marker.is_empty() || !starts(indent) {
+            return None;
+        }
+        let mut end = indent + marker.len();
+        // `%%`, `###`: repeated markers belong to the leader.
+        while starts(end) {
+            end += marker.len();
+        }
+        while line.get(end).is_some_and(|ch| *ch == ' ' || *ch == '\t') {
+            end += 1;
+        }
+        Some(line[indent..end].iter().collect())
+    }
+
+    /// Where a TeX comment starts in the middle of a line: the first `%`
+    /// that is not escaped as `\%`. Only for `%` comments.
+    fn trailing_comment(&self, line: &[char], from: usize) -> Option<usize> {
+        if self.comment.as_deref() != Some("%") {
+            return None;
+        }
+        (from..line.len()).find(|&i| {
+            line[i] == '%' && line[..i].iter().rev().take_while(|ch| **ch == '\\').count() % 2 == 0
+        })
+    }
+
     fn open_line(&mut self, buf: &mut Buffer, below: bool) {
         let c = self.cursor;
         let indent = buf.indent_of(c.line);
@@ -3900,6 +3995,9 @@ impl Vim {
                 } else {
                     self.cursor = buf.insert_char(c, ch);
                 }
+                if self.mode == Mode::Insert && self.opts.textwidth > 0 && !ch.is_whitespace() {
+                    self.auto_wrap(buf);
+                }
             }
             Key::Complete {
                 remove_before,
@@ -4351,6 +4449,10 @@ impl Vim {
                 self.opts.spell = on;
                 self.spell_menu = None;
             }
+            "tw" | "textwidth" => match val.and_then(|v| v.parse::<usize>().ok()) {
+                Some(v) if v <= 1000 => self.opts.textwidth = v,
+                _ => return false,
+            },
             "sw" | "shiftwidth" | "ts" | "tabstop" | "sts" | "softtabstop" => {
                 match val.and_then(|v| v.parse::<usize>().ok()) {
                     Some(v) if v > 0 && v <= 16 => self.opts.shiftwidth = v,
@@ -4955,6 +5057,94 @@ mod tests {
         assert_eq!(t.clip.as_deref(), Some("a\nc"));
         t.keys("G$p");
         assert_eq!(t.text(), "ab\ncd\nefa\n  c");
+    }
+
+    /// Type `text` in insert mode at the end of the buffer with a
+    /// `textwidth` of `tw`.
+    fn wrap_typing(start: &str, tw: usize, text: &str) -> T {
+        let mut t = T::new(start);
+        t.v.opts.textwidth = tw;
+        t.v.opts.autocomplete = false;
+        t.keys(&format!("GA{text}<Esc>"));
+        t
+    }
+
+    #[test]
+    fn typing_past_textwidth_breaks_the_line() {
+        // The word being typed moves down; the line ends at the last blank
+        // that fits.
+        let t = wrap_typing("", 20, "The quick brown fox jumps over");
+        assert_eq!(t.text(), "The quick brown fox\njumps over");
+        // Exactly at the width is fine.
+        let t = wrap_typing("", 20, "aaaa bbbb cccc ddddd");
+        assert_eq!(t.text(), "aaaa bbbb cccc ddddd");
+        // Several breaks while typing a long sentence.
+        let t = wrap_typing("", 12, "one two three four five six seven");
+        assert_eq!(t.text(), "one two\nthree four\nfive six\nseven");
+        // Indentation carries over.
+        let t = wrap_typing("  ", 12, "one two three");
+        assert_eq!(t.text(), "  one two\n  three");
+        // A word longer than the width goes on its own line; a line with
+        // no blank at all is left alone.
+        let t = wrap_typing("", 10, "a verylongwordhere");
+        assert_eq!(t.text(), "a\nverylongwordhere");
+        let t = wrap_typing("", 10, "supercalifragilistic");
+        assert_eq!(t.text(), "supercalifragilistic");
+        // Several blanks at the break all go.
+        let t = wrap_typing("", 10, "alpha    betagamma");
+        assert_eq!(t.text(), "alpha\nbetagamma");
+        // The closing bracket after the cursor comes along.
+        let t = wrap_typing("", 15, "see (the long remark");
+        assert_eq!(t.text(), "see (the long\nremark)");
+        // Off (0) by default.
+        let mut t = T::new("");
+        t.keys("Athe quick brown fox jumps over the lazy dog again and again<Esc>");
+        assert!(!t.text().contains('\n'));
+        // The whole insert is one undo step.
+        let mut t = wrap_typing("", 12, "one two three four");
+        assert_eq!(t.text(), "one two\nthree four");
+        t.keys("u");
+        assert_eq!(t.text(), "");
+    }
+
+    #[test]
+    fn wrapping_keeps_comments_comments() {
+        // A comment line goes on as a comment, with the same leader.
+        let t = wrap_typing("", 16, "% alpha beta gamma");
+        assert_eq!(t.text(), "% alpha beta\n% gamma");
+        let t = wrap_typing("  ", 16, "%% alpha beta gamma");
+        assert_eq!(t.text(), "  %% alpha beta\n  %% gamma");
+        // Breaking inside a comment at the end of a line.
+        let t = wrap_typing("", 20, "text here % note more words");
+        assert_eq!(t.text(), "text here % note\n% more words");
+        // ...but not when the break is before the comment.
+        let t = wrap_typing("", 12, "some words here % c");
+        assert_eq!(t.text(), "some words\nhere % c");
+        // `\%` is a percent sign, not a comment.
+        let t = wrap_typing("", 15, "50\\% of the cases are fine");
+        assert_eq!(t.text(), "50\\% of the\ncases are fine");
+        // Files with other comments, and files without any.
+        let mut t = T::new("");
+        t.v.opts.textwidth = 12;
+        t.v.comment = Some("#".into());
+        t.keys("A# one two three<Esc>");
+        assert_eq!(t.text(), "# one two\n# three");
+        let mut t = T::new("");
+        t.v.opts.textwidth = 12;
+        t.v.comment = None;
+        t.keys("A% one two three<Esc>");
+        assert_eq!(t.text(), "% one two\nthree");
+    }
+
+    #[test]
+    fn set_textwidth() {
+        let mut t = T::new("");
+        t.keys(":set tw=72<CR>");
+        assert_eq!(t.v.opts.textwidth, 72);
+        t.keys(":set textwidth=0<CR>");
+        assert_eq!(t.v.opts.textwidth, 0);
+        t.keys(":set tw=abc<CR>");
+        assert_eq!(t.v.opts.textwidth, 0);
     }
 
     #[test]

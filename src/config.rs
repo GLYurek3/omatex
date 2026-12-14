@@ -138,6 +138,10 @@ pub struct Settings {
     pub relative_number: bool,
     pub wrap: bool,
     pub shiftwidth: usize,
+    /// Typing past `text_width` columns breaks the line, taking the word
+    /// being typed along.
+    pub hard_wrap: bool,
+    pub text_width: usize,
     /// The unnamed register is the system clipboard.
     pub clipboard_unnamedplus: bool,
     /// Recolor the PDF with the Omarchy theme (paper → background, ink → foreground).
@@ -183,6 +187,8 @@ impl Default for Settings {
             relative_number: true,
             wrap: true,
             shiftwidth: 2,
+            hard_wrap: false,
+            text_width: 80,
             clipboard_unnamedplus: true,
             pdf_theme_colors: false,
             default_engine: Engine::Pdflatex,
@@ -221,6 +227,7 @@ impl Settings {
                 s.autocommit_secs = s.autocommit_secs.clamp(10, 24 * 3600);
                 s.editor_font_size = s.editor_font_size.clamp(8.0, 40.0);
                 s.shiftwidth = s.shiftwidth.clamp(1, 16);
+                s.text_width = s.text_width.clamp(20, 200);
                 s
             })
             .unwrap_or_default()

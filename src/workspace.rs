@@ -442,6 +442,7 @@ impl Workspace {
         self.vim.opts.relative_number = s.relative_number;
         self.vim.opts.wrap = s.wrap;
         self.vim.opts.shiftwidth = s.shiftwidth;
+        self.vim.opts.textwidth = if s.hard_wrap { s.text_width } else { 0 };
         self.vim.opts.unnamedplus = s.clipboard_unnamedplus;
         self.vim.opts.autopairs = s.autopairs;
         self.vim.opts.complete = s.tab_complete;

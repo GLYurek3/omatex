@@ -46,6 +46,7 @@ omatex --list          print all projects
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
 | Layout | The **Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; use the Layout menu or double-click the PDF to get back. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
 | Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
+| Breaking lines while typing | Turn on **Break lines while typing** in Settings → **Editor** and set the **Line width** (80 characters by default; a faint guide marks it). When typing in insert mode goes past it, the line breaks at the last space that fits, and the word you are typing comes down with the cursor, along with anything after it on the line. The new line keeps the indentation, and a `%` comment goes on as a comment (`\%` is not a comment). A word longer than the line goes on a line of its own. `u` undoes the breaks together with the typing. `:set tw=N` changes the width until you leave the project, and `:set tw=0` turns it off. |
 | Word count | Turn on **Show word count, headers and math** in Settings → **Editor**. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
 | PDF → code | Double-click in the PDF. |
 | Code → PDF | **Show in PDF**. |
@@ -80,7 +81,7 @@ The editor uses its own Vim engine. It supports:
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
-  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, and `sw=N`.
+  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, `sw=N` and `tw=N` (break lines past column N while typing; 0 is off).
 - **Clipboard:**
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
   - `Ctrl+V` pastes in insert mode and on the command line; in normal mode it starts a block selection. `Ctrl+Shift+V` pastes anywhere.

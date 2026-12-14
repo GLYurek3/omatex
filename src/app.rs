@@ -581,6 +581,38 @@ impl OmatexApp {
                         ui,
                         c,
                         false,
+                        "Break lines while typing",
+                        "Typing past the line width starts a new line, and the word you are \
+                         typing comes down with it. Comments stay comments.",
+                        &mut s.hard_wrap,
+                    );
+                    divider(ui, c);
+                    ui.add_enabled_ui(s.hard_wrap, |ui| {
+                        row_w(
+                            ui,
+                            c,
+                            true,
+                            "Line width",
+                            "Where lines break, in characters. A faint guide shows it in the \
+                             editor. :set tw=N changes it for this session.",
+                            130.0,
+                            |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut s.text_width)
+                                            .range(20..=200)
+                                            .speed(0.5)
+                                            .suffix(" columns"),
+                                    )
+                                    .changed();
+                            },
+                        );
+                    });
+                    divider(ui, c);
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
                         "Close brackets automatically",
                         "Typing ( [ or { also adds the closing bracket.",
                         &mut s.autopairs,

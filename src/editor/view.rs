@@ -617,6 +617,18 @@ impl EditorView {
         let gutter =
             Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter_w, rect.bottom()));
         painter.rect_filled(gutter, 0.0, c.panel);
+        // Where typing breaks lines (`textwidth`).
+        let tw = vim.opts.textwidth;
+        if tw > 0 {
+            let x = text_x0 + tw as f32 * char_w;
+            if x < rect.right() - scrollbar_w {
+                painter.vline(
+                    x.round() + 0.5,
+                    rect.y_range(),
+                    egui::Stroke::new(1.0, c.faint.gamma_multiply(0.35)),
+                );
+            }
+        }
 
         let sel = vim.selection();
         let mode = vim.mode();
