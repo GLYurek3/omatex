@@ -40,13 +40,13 @@ omatex --list          print all projects
 
 | | |
 |---|---|
-| Where you left off | Opening a project returns to the file you had open, with the cursor where it was, and every other file you had opened keeps its own position. This stops once the project was last open 90 days ago or more (about 3 months); change the limit, or turn it off, under **Return to where you left off** in Settings. |
+| Where you left off | Opening a project returns to the file you had open, with the cursor where it was, and every other file you had opened keeps its own position. This stops once the project was last open 90 days ago or more (about 3 months); change the limit, or turn it off, in Settings → **Projects**. |
 | Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or the **Recompile** button. The ▾ menu has a clean rebuild, stop, and the main-document setting. |
 | Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project, through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
 | Layout | The **Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; use the Layout menu or double-click the PDF to get back. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
 | Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
-| Word count | Turn on **Show word count, headers and math in the status line** in Settings. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
+| Word count | Turn on **Show word count, headers and math** in Settings → **Editor**. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
 | PDF → code | Double-click in the PDF. |
 | Code → PDF | **Show in PDF**. |
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
@@ -115,7 +115,7 @@ The button with the current branch's name at the top of History opens **Branches
   - **Merge** brings another branch's changes into the current one. If both branches changed the same lines, the merge is undone and nothing changes; OmaTeX names the files so you can copy the changes over by hand.
   - **Rename** and **Delete**. If a branch has versions that no other branch has, you are asked again before they are lost.
 - **Tags** name a version, such as `submitted` or `v1.0`, with an optional message. Make one with **New tag** or **Tag this version** in History. **Show** selects the tagged version in History.
-- **Signing**: turn on **Sign commits and tags with GPG** in Settings, then pick a key, or leave the key on git's `user.signingkey`. Every commit is then signed, including automatic ones, as are tags. History shows each version's signature. GPG may ask for your passphrase (through pinentry) when its cache runs out. If signing fails, the commit is not made and you see why.
+- **Signing**: turn on **Sign commits and tags with GPG** in Settings → **History & signing**, then pick a key, or leave the key on git's `user.signingkey`. Every commit is then signed, including automatic ones, as are tags. History shows each version's signature. GPG may ask for your passphrase (through pinentry) when its cache runs out. If signing fails, the commit is not made and you see why.
 
 ## Completion and brackets
 
@@ -143,7 +143,7 @@ The menu opens after `\` and a letter, at once inside `\begin{`, `\ref{`, `\cite
 
 When there is nothing to complete (at the start of a line, after a space) Tab indents as usual. A completion is one step for `u`, and `.` repeats it.
 
-If you prefer the menu only on demand, turn off **Show suggestions while typing** in Settings (or `:set noac`); Tab then opens it.
+If you prefer the menu only on demand, turn off **Show suggestions while typing** in Settings → **Spelling & completion** (or `:set noac`); Tab then opens it.
 
 **Brackets close themselves:**
 - **Pairs:** `(`, `[` and `{` insert `)`, `]` and `}` with the cursor between. After a backslash you get the LaTeX pairs: `\(` `\)`, `\[` `\]` and `\{` `\}`.
@@ -172,7 +172,7 @@ OmaTeX checks the prose in `.tex` files against the system's English Hunspell di
 - Arguments that are not prose: labels, references, citations, file names, packages, colours, lengths, URLs.
 - Words with digits, all-capital acronyms such as `PDF`, and names with inner capitals such as `LaTeX`.
 
-**Settings:** turn checking off, or pick another installed English dictionary (such as `en_US-large`, `en_GB`), under **Check spelling in**. `:set nospell` turns it off in the open project until you leave it.
+**Settings:** turn checking off, or pick another installed English dictionary (such as `en_US-large`, `en_GB`), in Settings → **Spelling & completion** (**Check spelling** and **Language**). `:set nospell` turns it off in the open project until you leave it.
 
 ## Formatter
 
@@ -235,6 +235,10 @@ Right-click a tag, in the sidebar or on a project, to pick its color. The eight 
 `OMATEX_HOME=/some/dir` keeps projects, settings and downloads inside that folder instead. This is useful for trying things out.
 
 Because the `files/` folders are plain git repositories, you can also use `git log`, `lazygit` or a remote on them yourself. If git has no identity configured, commits use your login name (`$USER@localhost`) without changing your git config.
+
+## Settings
+
+**⚙ Settings** (on the project list, or the gear in a project) has five pages: **Editor**, **Spelling & completion**, **Compiling & PDF**, **Projects** and **History & signing**. Each setting shows what it does under its name; switches turn things on and off, and settings that depend on another are dimmed while it is off. Changes apply and are saved at once. `Esc` closes the window.
 
 ## Omarchy integration
 

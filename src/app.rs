@@ -90,6 +90,8 @@ pub struct OmatexApp {
     gpg_keys_rx: Option<Receiver<GpgLookup>>,
     /// git's own `user.signingkey`.
     git_signing_key: Option<String>,
+    /// The page shown in Settings.
+    settings_page: crate::settings_view::SettingsPage,
 }
 
 impl OmatexApp {
@@ -131,6 +133,7 @@ impl OmatexApp {
             jobs_rx,
             ws: None,
             show_settings: false,
+            settings_page: Default::default(),
             title: String::new(),
             startup_error,
             gpg_keys: None,
@@ -274,14 +277,17 @@ impl OmatexApp {
         git_key: &Option<String>,
         refresh: &mut bool,
     ) -> bool {
+        use crate::settings_view::{divider, note, stacked_row, toggle_row};
         let mut changed = false;
-        let r = ui
-            .checkbox(&mut s.sign_commits, "Sign commits and tags with GPG")
-            .on_hover_text(
-                "Every version (and tag) is signed with your GPG key. GPG asks for the key's \
-                 passphrase when it needs it.",
-            );
-        if r.changed() {
+        if toggle_row(
+            ui,
+            c,
+            false,
+            "Sign commits and tags with GPG",
+            "Every version and tag is signed with your key. GPG asks for the key's \
+             passphrase when it needs it.",
+            &mut s.sign_commits,
+        ) {
             changed = true;
             // Turning it on with no key chosen: take git's key, or the only one.
             if s.sign_commits
@@ -293,80 +299,85 @@ impl OmatexApp {
                 s.signing_key = first.fingerprint.clone();
             }
         }
+        divider(ui, c);
         ui.add_enabled_ui(s.sign_commits, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Key");
-                let label_of = |key: &str| -> String {
-                    if key.is_empty() {
-                        return match git_key {
-                            Some(g) => format!("git's user.signingkey ({g})"),
-                            None => "git's user.signingkey (not set)".into(),
+            stacked_row(
+                ui,
+                c,
+                true,
+                "Signing key",
+                "One of your GPG secret keys, or the key git is set up with.",
+                |ui| {
+                    ui.horizontal(|ui| {
+                        let label_of = |key: &str| -> String {
+                            if key.is_empty() {
+                                return match git_key {
+                                    Some(g) => format!("git's user.signingkey ({g})"),
+                                    None => "git's user.signingkey (not set)".into(),
+                                };
+                            }
+                            match keys {
+                                Some(Ok(list)) => list
+                                    .iter()
+                                    .find(|k| k.fingerprint == key)
+                                    .map(|k| k.label())
+                                    .unwrap_or_else(|| format!("{key} (not found)")),
+                                _ => key.to_string(),
+                            }
                         };
-                    }
-                    match keys {
-                        Some(Ok(list)) => list
-                            .iter()
-                            .find(|k| k.fingerprint == key)
-                            .map(|k| k.label())
-                            .unwrap_or_else(|| format!("{key} (not found)")),
-                        _ => key.to_string(),
-                    }
-                };
-                egui::ComboBox::from_id_salt("signing-key")
-                    .width(330.0)
-                    .selected_text(label_of(&s.signing_key))
-                    .show_ui(ui, |ui| {
-                        changed |= ui
-                            .selectable_value(&mut s.signing_key, String::new(), label_of(""))
-                            .changed();
-                        if let Some(Ok(list)) = keys {
-                            for k in list {
+                        let w = (ui.available_width() - 40.0).max(200.0);
+                        egui::ComboBox::from_id_salt("signing-key")
+                            .width(w)
+                            .truncate()
+                            .selected_text(label_of(&s.signing_key))
+                            .show_ui(ui, |ui| {
                                 changed |= ui
                                     .selectable_value(
                                         &mut s.signing_key,
-                                        k.fingerprint.clone(),
-                                        k.label(),
+                                        String::new(),
+                                        label_of(""),
                                     )
                                     .changed();
-                            }
+                                if let Some(Ok(list)) = keys {
+                                    for k in list {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut s.signing_key,
+                                                k.fingerprint.clone(),
+                                                k.label(),
+                                            )
+                                            .changed();
+                                    }
+                                }
+                            });
+                        if ui
+                            .button("⟳")
+                            .on_hover_text("Look for keys again")
+                            .clicked()
+                        {
+                            *refresh = true;
                         }
                     });
-                if ui
-                    .small_button("⟳")
-                    .on_hover_text("Look for keys again")
-                    .clicked()
-                {
-                    *refresh = true;
-                }
-            });
+                },
+            );
             match keys {
-                None => {
-                    ui.label(RichText::new("Looking for GPG keys…").small().color(c.dim));
-                }
-                Some(Err(e)) => {
-                    ui.label(
-                        RichText::new(format!("Could not list GPG keys: {e}"))
-                            .small()
-                            .color(c.error),
-                    );
-                }
-                Some(Ok(list)) if list.is_empty() => {
-                    ui.label(
-                        RichText::new(
-                            "No GPG secret keys found. Make one in a terminal with: \
-                             gpg --full-generate-key",
-                        )
-                        .small()
-                        .color(c.warning),
-                    );
-                }
+                None => note(ui, true, "Looking for GPG keys…", c.dim),
+                Some(Err(e)) => note(ui, true, &format!("Could not list GPG keys: {e}"), c.error),
+                Some(Ok(list)) if list.is_empty() => note(
+                    ui,
+                    true,
+                    "No GPG secret keys found. Make one in a terminal with: \
+                     gpg --full-generate-key",
+                    c.warning,
+                ),
                 Some(Ok(_)) => {}
             }
             if s.sign_commits && s.signing_key.is_empty() && git_key.is_none() {
-                ui.label(
-                    RichText::new("Pick a key: git has no user.signingkey set.")
-                        .small()
-                        .color(c.warning),
+                note(
+                    ui,
+                    true,
+                    "Pick a key: git has no user.signingkey set.",
+                    c.warning,
                 );
             }
         });
@@ -401,6 +412,7 @@ impl OmatexApp {
     }
 
     fn settings_ui(&mut self, ctx: &egui::Context) {
+        use crate::settings_view::SettingsPage;
         if !self.show_settings {
             // Look the keys up again next time Settings opens.
             if self.gpg_keys_rx.is_none() {
@@ -412,233 +424,84 @@ impl OmatexApp {
         let mut open = true;
         let mut changed = false;
         let c = self.colors.clone();
-        egui::Window::new("Settings")
+        // Escape closes Settings (unless it is closing a drop-down).
+        if !egui::Popup::is_any_open(ctx)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            open = false;
+        }
+        let page_h = 560.0;
+        egui::Window::new(RichText::new("Settings").strong())
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .fixed_size([860.0, page_h])
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                let s = &mut self.settings;
-                ui.label(RichText::new("History").strong().color(c.accent));
-                changed |= ui
-                    .checkbox(&mut s.autocommit, "Commit changes to git automatically")
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.add_enabled_ui(s.autocommit, |ui| {
-                        ui.label("Every");
-                        let mut mins = s.autocommit_secs as f32 / 60.0;
-                        let r = ui.add(
-                            egui::Slider::new(&mut mins, 0.25..=30.0)
-                                .logarithmic(true)
-                                .suffix(" min")
-                                .max_decimals(2),
-                        );
-                        if r.changed() {
-                            s.autocommit_secs = ((mins * 60.0).round() as u64).clamp(10, 1800);
-                            changed = true;
-                        }
-                    });
-                });
-                ui.label(
-                    RichText::new("A commit is only made when something changed.")
-                        .small()
-                        .color(c.dim),
-                );
-                let mut refresh = false;
-                changed |= Self::signing_ui(
-                    ui,
-                    s,
-                    &c,
-                    &self.gpg_keys,
-                    &self.git_signing_key,
-                    &mut refresh,
-                );
-                if refresh {
-                    self.gpg_keys = None;
-                }
-                ui.add_space(8.0);
-                ui.label(RichText::new("Compiling").strong().color(c.accent));
-                changed |= ui
-                    .checkbox(&mut s.auto_compile, "Recompile automatically while typing")
-                    .changed();
-                ui.horizontal(|ui| {
-                    ui.label("Default compiler for new projects");
-                    egui::ComboBox::from_id_salt("default-engine")
-                        .selected_text(s.default_engine.label())
-                        .show_ui(ui, |ui| {
-                            for e in Engine::ALL {
-                                changed |= ui
-                                    .selectable_value(&mut s.default_engine, e, e.label())
-                                    .changed();
-                            }
-                        });
-                });
-                changed |= ui
-                    .checkbox(
-                        &mut s.pdf_theme_colors,
-                        "Show the PDF in the Omarchy theme's colors",
-                    )
-                    .changed();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Editor").strong().color(c.accent));
-                ui.horizontal(|ui| {
-                    ui.label("Font size");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut s.editor_font_size, 9.0..=32.0).step_by(0.5))
-                        .changed();
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Indent width");
-                    changed |= ui
-                        .add(egui::Slider::new(&mut s.shiftwidth, 1..=8))
-                        .changed();
-                });
-                changed |= ui
-                    .checkbox(&mut s.relative_number, "Relative line numbers")
-                    .changed();
-                changed |= ui.checkbox(&mut s.wrap, "Wrap long lines").changed();
-                changed |= ui
-                    .checkbox(
-                        &mut s.restore_position,
-                        "Return to where you left off when opening a project",
-                    )
-                    .on_hover_text("Opens the file you had open, with the cursor where it was.")
-                    .changed();
-                ui.add_enabled_ui(s.restore_position, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_space(18.0);
-                        ui.label("unless it was last open");
-                        changed |= ui
-                            .add(
-                                egui::DragValue::new(&mut s.restore_position_days)
-                                    .range(1..=3650)
-                                    .speed(1.0)
-                                    .suffix(" days"),
-                            )
-                            .changed();
-                        ui.label("ago or more");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.add_space(18.0);
-                        ui.label(
-                            RichText::new(format!(
-                                "That is {}.",
-                                crate::util::days_in_words(s.restore_position_days)
-                            ))
-                            .small()
-                            .color(c.dim),
-                        );
-                    });
-                });
-                changed |= ui
-                    .checkbox(
-                        &mut s.show_word_count,
-                        "Show word count, headers and math in the status line",
-                    )
-                    .on_hover_text(
-                        "Counts the whole document (the main file and the files it \
-                         includes), like Overleaf's word count.",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(&mut s.autopairs, "Close brackets automatically: ( [ {")
-                    .changed();
-                let dicts = crate::spell::dictionaries();
-                ui.horizontal(|ui| {
-                    changed |= ui
-                        .checkbox(&mut s.spell_check, "Check spelling in")
-                        .on_hover_text(
-                            "Misspelled words in .tex files get a red underline. Right-click one, \
-                             or press z= on it, for suggestions. ]s and [s jump between them, \
-                             zg adds a word to your dictionary.",
-                        )
-                        .changed();
-                    ui.add_enabled_ui(s.spell_check && !dicts.is_empty(), |ui| {
-                        egui::ComboBox::from_id_salt("spell-dict")
-                            .selected_text(crate::spell::label(&s.spell_dict))
-                            .show_ui(ui, |ui| {
-                                for (code, _) in &dicts {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut s.spell_dict,
-                                            code.clone(),
-                                            crate::spell::label(code),
-                                        )
-                                        .changed();
+                ui.horizontal_top(|ui| {
+                    // ---- the list of pages
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(230.0, page_h),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.set_width(230.0);
+                            ui.set_min_height(page_h);
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for p in SettingsPage::ALL {
+                                if crate::settings_view::page_button(
+                                    ui,
+                                    &c,
+                                    p,
+                                    self.settings_page == p,
+                                )
+                                .clicked()
+                                {
+                                    self.settings_page = p;
                                 }
+                            }
+                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    RichText::new("follows the Omarchy theme live")
+                                        .small()
+                                        .color(c.faint),
+                                );
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} · {} {}",
+                                        self.look.font_family, self.look.base_size, "pt"
+                                    ))
+                                    .small()
+                                    .color(c.dim),
+                                );
+                                ui.label(
+                                    RichText::new(format!("Theme: {}", self.look.theme_name))
+                                        .small()
+                                        .color(c.dim),
+                                );
+                            });
+                        },
+                    );
+                    ui.separator();
+                    // ---- the page
+                    ui.vertical(|ui| {
+                        let page = self.settings_page;
+                        ui.label(
+                            RichText::new(format!("{}  {}", page.icon(), page.label()))
+                                .heading()
+                                .color(c.bright),
+                        );
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("settings-page", page as u8))
+                            .auto_shrink([false, false])
+                            .max_height(page_h - 40.0)
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width() - 12.0);
+                                changed |= self.settings_page_ui(ui, &c, page);
                             });
                     });
                 });
-                if s.spell_check && !dicts.iter().any(|(c, _)| *c == s.spell_dict) {
-                    ui.label(
-                        RichText::new(if dicts.is_empty() {
-                            "No English dictionary found. Install it with: omarchy pkg add hunspell-en_us"
-                        } else {
-                            "That dictionary is no longer installed; pick another."
-                        })
-                        .small()
-                        .color(c.error),
-                    );
-                }
-                changed |= ui
-                    .checkbox(
-                        &mut s.tab_complete,
-                        "Tab completes commands, environments, labels and citations",
-                    )
-                    .on_hover_text(
-                        "With nothing to complete, Tab indents as usual. Ctrl+N always completes.",
-                    )
-                    .changed();
-                ui.indent("complete-while-typing", |ui| {
-                    ui.add_enabled_ui(s.tab_complete, |ui| {
-                        changed |= ui
-                            .checkbox(
-                                &mut s.complete_while_typing,
-                                "Show suggestions while typing",
-                            )
-                            .on_hover_text(
-                                "The menu opens by itself. Tab and Shift+Tab move through it, \
-                                 Enter accepts. Until you press Tab, Enter starts a new line as usual.",
-                            )
-                            .changed();
-                    });
-                });
-                changed |= ui
-                    .checkbox(
-                        &mut s.format_on_save,
-                        "Format TeX files when saving (:w or Ctrl+S)",
-                    )
-                    .on_hover_text(
-                        "Fixes indentation, trailing spaces, blank lines and table columns. \
-                         Ctrl+Shift+F or :Format formats at any time.",
-                    )
-                    .changed();
-                changed |= ui
-                    .checkbox(
-                        &mut s.clipboard_unnamedplus,
-                        "Yank and put use the system clipboard (unnamedplus)",
-                    )
-                    .changed();
-                ui.add_space(8.0);
-                ui.label(RichText::new("Omarchy").strong().color(c.accent));
-                ui.label(format!(
-                    "Theme: {}  ·  Font: {}  ·  Text size: {}",
-                    self.look.theme_name, self.look.font_family, self.look.base_size
-                ));
-                ui.label(
-                    RichText::new("OmaTeX follows the Omarchy theme, font and text size live.")
-                        .small()
-                        .color(c.dim),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Projects are stored in {}",
-                        self.store.root().display()
-                    ))
-                    .small()
-                    .color(c.dim),
-                );
             });
         if changed {
             crate::git::set_signing(self.settings.signing());
@@ -652,6 +515,331 @@ impl OmatexApp {
         if !open {
             self.show_settings = false;
         }
+    }
+
+    /// One page of Settings; returns whether a setting changed.
+    fn settings_page_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        c: &Colors,
+        page: crate::settings_view::SettingsPage,
+    ) -> bool {
+        use crate::settings_view::{SettingsPage, divider, note, row, row_w, section, toggle_row};
+        let mut changed = false;
+        let s = &mut self.settings;
+        match page {
+            SettingsPage::Editor => {
+                section(ui, c, "Text", |ui| {
+                    row(ui, c, false, "Font size", "The editor's text size.", |ui| {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut s.editor_font_size, 9.0..=32.0).step_by(0.5),
+                            )
+                            .changed();
+                    });
+                    divider(ui, c);
+                    row(
+                        ui,
+                        c,
+                        false,
+                        "Indent width",
+                        "Spaces per indent level, for >>, = and the formatter.",
+                        |ui| {
+                            let unit = if s.shiftwidth == 1 {
+                                " space"
+                            } else {
+                                " spaces"
+                            };
+                            changed |= ui
+                                .add(egui::Slider::new(&mut s.shiftwidth, 1..=8).suffix(unit))
+                                .changed();
+                        },
+                    );
+                    divider(ui, c);
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Wrap long lines",
+                        "Long lines continue on the next screen line instead of running off \
+                         to the right.",
+                        &mut s.wrap,
+                    );
+                    divider(ui, c);
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Relative line numbers",
+                        "Number lines by their distance from the cursor, handy for counts \
+                         such as 5j or d3k.",
+                        &mut s.relative_number,
+                    );
+                });
+                section(ui, c, "Editing", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Close brackets automatically",
+                        "Typing ( [ or { also adds the closing bracket.",
+                        &mut s.autopairs,
+                    );
+                    divider(ui, c);
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Format TeX files when saving",
+                        "Fixes indentation, trailing spaces, blank lines and table columns on \
+                         :w or Ctrl+S. Ctrl+Shift+F or :Format formats at any time.",
+                        &mut s.format_on_save,
+                    );
+                    divider(ui, c);
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Use the system clipboard",
+                        "Yank and put go through the system clipboard (unnamedplus), so y \
+                         and p work with other apps.",
+                        &mut s.clipboard_unnamedplus,
+                    );
+                });
+                section(ui, c, "Status line", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Show word count, headers and math",
+                        "Counts the whole document, the main file and the files it includes, \
+                         like Overleaf's word count.",
+                        &mut s.show_word_count,
+                    );
+                });
+            }
+            SettingsPage::Writing => {
+                let dicts = crate::spell::dictionaries();
+                section(ui, c, "Spelling", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Check spelling",
+                        "Misspelled words in .tex files get a red underline. Right-click one \
+                         or press z= for suggestions; ]s and [s jump between them, zg adds a \
+                         word to your dictionary.",
+                        &mut s.spell_check,
+                    );
+                    divider(ui, c);
+                    ui.add_enabled_ui(s.spell_check && !dicts.is_empty(), |ui| {
+                        row_w(
+                            ui,
+                            c,
+                            true,
+                            "Language",
+                            "The Hunspell dictionary to check with.",
+                            210.0,
+                            |ui| {
+                                egui::ComboBox::from_id_salt("spell-dict")
+                                    .width(200.0)
+                                    .selected_text(crate::spell::label(&s.spell_dict))
+                                    .show_ui(ui, |ui| {
+                                        for (code, _) in &dicts {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut s.spell_dict,
+                                                    code.clone(),
+                                                    crate::spell::label(code),
+                                                )
+                                                .changed();
+                                        }
+                                    });
+                            },
+                        );
+                    });
+                    if s.spell_check && !dicts.iter().any(|(c, _)| *c == s.spell_dict) {
+                        note(
+                            ui,
+                            true,
+                            if dicts.is_empty() {
+                                "No English dictionary found. Install it with: omarchy pkg add \
+                                 hunspell-en_us"
+                            } else {
+                                "That dictionary is no longer installed; pick another."
+                            },
+                            c.error,
+                        );
+                    }
+                });
+                section(ui, c, "Completion", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Tab completes",
+                        "Commands, environments, labels, citations and file names. With \
+                         nothing to complete, Tab indents as usual. Ctrl+N always completes.",
+                        &mut s.tab_complete,
+                    );
+                    divider(ui, c);
+                    ui.add_enabled_ui(s.tab_complete, |ui| {
+                        changed |= toggle_row(
+                            ui,
+                            c,
+                            true,
+                            "Show suggestions while typing",
+                            "The menu opens by itself. Tab and Shift+Tab move through it, Enter \
+                             accepts; until you press Tab, Enter starts a new line as usual.",
+                            &mut s.complete_while_typing,
+                        );
+                    });
+                });
+            }
+            SettingsPage::Compiling => {
+                section(ui, c, "Compiling", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Recompile while typing",
+                        "Compiles 1.5 seconds after you stop typing. Ctrl+Enter or Ctrl+S \
+                         compile at any time.",
+                        &mut s.auto_compile,
+                    );
+                    divider(ui, c);
+                    row_w(
+                        ui,
+                        c,
+                        false,
+                        "Compiler for new projects",
+                        "Each project can switch its own compiler in its toolbar.",
+                        150.0,
+                        |ui| {
+                            egui::ComboBox::from_id_salt("default-engine")
+                                .width(140.0)
+                                .selected_text(s.default_engine.label())
+                                .show_ui(ui, |ui| {
+                                    for e in Engine::ALL {
+                                        changed |= ui
+                                            .selectable_value(&mut s.default_engine, e, e.label())
+                                            .changed();
+                                    }
+                                });
+                        },
+                    );
+                });
+                section(ui, c, "PDF", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Show the PDF in the theme's colors",
+                        "The page takes the Omarchy theme's background and the text its \
+                         foreground. Downloads and exports are not changed.",
+                        &mut s.pdf_theme_colors,
+                    );
+                });
+            }
+            SettingsPage::Projects => {
+                section(ui, c, "Opening a project", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Return to where you left off",
+                        "Opens the file you had open, with the cursor where it was.",
+                        &mut s.restore_position,
+                    );
+                    divider(ui, c);
+                    ui.add_enabled_ui(s.restore_position, |ui| {
+                        let desc = format!(
+                            "That is {}. A project last open longer ago starts at the top of \
+                             its main file.",
+                            crate::util::days_in_words(s.restore_position_days)
+                        );
+                        row_w(ui, c, true, "Forget the spot after", &desc, 100.0, |ui| {
+                            changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut s.restore_position_days)
+                                        .range(1..=3650)
+                                        .speed(1.0)
+                                        .suffix(" days"),
+                                )
+                                .changed();
+                        });
+                    });
+                });
+                section(ui, c, "Storage", |ui| {
+                    let root = self.store.root().to_path_buf();
+                    row_w(
+                        ui,
+                        c,
+                        false,
+                        "Projects folder",
+                        &root.display().to_string(),
+                        150.0,
+                        |ui| {
+                            if ui.button("🗁  Open folder").clicked() {
+                                crate::util::open_external(&root);
+                            }
+                        },
+                    );
+                });
+            }
+            SettingsPage::History => {
+                section(ui, c, "Automatic commits", |ui| {
+                    changed |= toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Commit changes to git automatically",
+                        "Every project is a git repository. A commit is only made when \
+                         something changed.",
+                        &mut s.autocommit,
+                    );
+                    divider(ui, c);
+                    ui.add_enabled_ui(s.autocommit, |ui| {
+                        row(
+                            ui,
+                            c,
+                            true,
+                            "Commit every",
+                            "While a project is open.",
+                            |ui| {
+                                let mut mins = s.autocommit_secs as f32 / 60.0;
+                                let r = ui.add(
+                                    egui::Slider::new(&mut mins, 0.25..=30.0)
+                                        .logarithmic(true)
+                                        .suffix(" min")
+                                        .max_decimals(2),
+                                );
+                                if r.changed() {
+                                    s.autocommit_secs =
+                                        ((mins * 60.0).round() as u64).clamp(10, 1800);
+                                    changed = true;
+                                }
+                            },
+                        );
+                    });
+                });
+                let mut refresh = false;
+                section(ui, c, "Signing", |ui| {
+                    changed |= Self::signing_ui(
+                        ui,
+                        s,
+                        c,
+                        &self.gpg_keys,
+                        &self.git_signing_key,
+                        &mut refresh,
+                    );
+                });
+                if refresh {
+                    self.gpg_keys = None;
+                }
+            }
+        }
+        changed
     }
 }
 

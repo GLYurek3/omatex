@@ -9,6 +9,7 @@ mod home;
 mod import;
 mod pdf;
 mod project;
+mod settings_view;
 mod spell;
 mod templates;
 mod theme;
