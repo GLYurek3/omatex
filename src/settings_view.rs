@@ -505,3 +505,91 @@ pub fn macros_page(ui: &mut Ui, c: &Colors, s: &mut crate::config::Settings) -> 
     });
     changed
 }
+
+// ------------------------------------------------------------ the Vim question
+
+/// "How do you quit Vim?": asked before Vim key bindings go on, so that
+/// nobody ends up stuck in Normal mode.
+#[derive(Default)]
+pub struct VimQuiz {
+    picked: Option<usize>,
+    /// The last answer was wrong.
+    wrong: bool,
+}
+
+/// The answers, and which one is right.
+pub const VIM_QUIZ: [&str; 4] = [
+    "Ctrl+C",
+    "Esc, then type :q and press Enter",
+    "Close the window and hope for the best",
+    "You don't. You live there now.",
+];
+pub const VIM_QUIZ_ANSWER: usize = 1;
+
+/// Draw the question. `Some(true)`: answered right, turn Vim on;
+/// `Some(false)`: cancelled.
+pub fn vim_quiz(ctx: &egui::Context, c: &Colors, quiz: &mut VimQuiz) -> Option<bool> {
+    let mut out = None;
+    let resp = egui::Modal::new(egui::Id::unique("vim-quiz")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.label(
+            RichText::new("Before Vim key bindings go on…")
+                .heading()
+                .color(c.bright),
+        );
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(
+                "With Vim keys, letters are commands until you press i to type, and \
+                 the project list and PDF answer to j, k, gg and G. People get stuck. \
+                 So, one question first:",
+            )
+            .color(c.dim),
+        );
+        ui.add_space(8.0);
+        ui.label(RichText::new("How do you quit Vim?").strong().color(c.fg));
+        ui.add_space(4.0);
+        for (i, a) in VIM_QUIZ.iter().enumerate() {
+            if ui.radio(quiz.picked == Some(i), *a).clicked() {
+                quiz.picked = Some(i);
+                quiz.wrong = false;
+            }
+        }
+        if quiz.wrong {
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new(
+                    "Not quite. Esc goes back to Normal mode, then :q and Enter quits \
+                     (:wq saves first). Vim stays off for now: try again.",
+                )
+                .color(c.error),
+            );
+        }
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let ok = egui::Button::new(RichText::new("Turn on Vim").color(c.on_accent).strong())
+                .fill(c.accent);
+            if ui.add_enabled(quiz.picked.is_some(), ok).clicked() {
+                if quiz.picked == Some(VIM_QUIZ_ANSWER) {
+                    out = Some(true);
+                } else {
+                    quiz.wrong = true;
+                    quiz.picked = None;
+                }
+            }
+            if ui.button("Cancel").clicked() {
+                out = Some(false);
+            }
+        });
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new("You can turn them off again here, in Settings → Editor.")
+                .small()
+                .color(c.faint),
+        );
+    });
+    if out.is_none() && resp.should_close() {
+        out = Some(false);
+    }
+    out
+}

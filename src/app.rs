@@ -97,6 +97,8 @@ pub struct OmatexApp {
     git_signing_key: Option<String>,
     /// The page shown in Settings.
     settings_page: crate::settings_view::SettingsPage,
+    /// "How do you quit Vim?", asked before Vim key bindings go on.
+    vim_quiz: Option<crate::settings_view::VimQuiz>,
 }
 
 impl OmatexApp {
@@ -148,6 +150,7 @@ impl OmatexApp {
             library,
             refs: Default::default(),
             settings_page: Default::default(),
+            vim_quiz: None,
             title: String::new(),
             startup_error,
             gpg_keys: None,
@@ -438,8 +441,10 @@ impl OmatexApp {
         let mut open = true;
         let mut changed = false;
         let c = self.colors.clone();
-        // Escape closes Settings (unless it is closing a drop-down).
-        if !egui::Popup::is_any_open(ctx)
+        // Escape closes Settings (unless it is closing a drop-down or the
+        // Vim question).
+        if self.vim_quiz.is_none()
+            && !egui::Popup::is_any_open(ctx)
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             open = false;
@@ -517,6 +522,17 @@ impl OmatexApp {
                     });
                 });
             });
+        if let Some(quiz) = &mut self.vim_quiz
+            && let Some(passed) = crate::settings_view::vim_quiz(ctx, &c, quiz)
+        {
+            self.vim_quiz = None;
+            if passed {
+                self.settings.vim_mode = true;
+                changed = true;
+                self.toasts
+                    .info("Vim key bindings are on. Esc, then :q is the way out");
+            }
+        }
         if changed {
             crate::git::set_signing(self.settings.signing());
             if let Err(e) = self.settings.save() {
@@ -543,6 +559,27 @@ impl OmatexApp {
         let s = &mut self.settings;
         match page {
             SettingsPage::Editor => {
+                section(ui, c, "Keys", |ui| {
+                    let mut on = s.vim_mode;
+                    if toggle_row(
+                        ui,
+                        c,
+                        false,
+                        "Vim key bindings",
+                        "Vim's modes in the editor, and j, k, gg, G and friends in the \
+                         project list and the PDF. Off, everything uses the usual keys: \
+                         arrows, Shift to select, Ctrl+Z, Ctrl+C, Ctrl+F.",
+                        &mut on,
+                    ) {
+                        if on {
+                            // Make sure there is a way out first.
+                            self.vim_quiz = Some(Default::default());
+                        } else {
+                            s.vim_mode = false;
+                            changed = true;
+                        }
+                    }
+                });
                 section(ui, c, "Text", |ui| {
                     row(ui, c, false, "Font size", "The editor's text size.", |ui| {
                         changed |= ui

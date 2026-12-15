@@ -181,6 +181,9 @@ pub struct Settings {
     /// `\cite{` also offers references from the library, copying the one
     /// chosen into the project.
     pub cite_from_library: bool,
+    /// Vim key bindings: in the editor (modes), the project list and the
+    /// PDF viewer. Off, they all use the usual keys.
+    pub vim_mode: bool,
     /// Tab after a macro's trigger expands it.
     pub tab_macros: bool,
     /// Chosen tag colors: a theme color name (`blue`, `accent`, ...) or
@@ -221,6 +224,7 @@ impl Default for Settings {
             online_lookup: true,
             cite_command: "cite".to_string(),
             cite_from_library: true,
+            vim_mode: true,
             tab_macros: true,
             tag_colors: Default::default(),
             macros: crate::editor::snippet::defaults(),
@@ -347,5 +351,17 @@ mod macro_tests {
         let old: Settings = toml::from_str("autocommit = true\n").unwrap();
         assert_eq!(old.macros, crate::editor::snippet::defaults());
         assert!(old.tab_macros);
+    }
+
+    #[test]
+    fn vim_mode_is_saved_and_on_for_old_configs() {
+        let mut s = Settings::default();
+        assert!(s.vim_mode);
+        s.vim_mode = false;
+        let back: Settings = toml::from_str(&toml::to_string_pretty(&s).unwrap()).unwrap();
+        assert!(!back.vim_mode);
+        // Before the setting, the editor always had Vim keys.
+        let old: Settings = toml::from_str("autocommit = true\n").unwrap();
+        assert!(old.vim_mode);
     }
 }

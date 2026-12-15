@@ -52,6 +52,7 @@ omatex --list          print all projects
 | PDF → code | Double-click in the PDF. |
 | Code → PDF | **Show in PDF**. |
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
+| PDF keys | Click the PDF to give it the keyboard (a thin line shows it has it); `Esc` or a click in the editor gives it back. In **PDF only** and in its own window it always has the keyboard. With Vim keys: `j`/`k` scroll, `h`/`l` move sideways, `Ctrl-d`/`Ctrl-u` half a screen, `Ctrl-f`/`Ctrl-b` and `Space`/`Shift+Space` a screen, `J`/`K` next and previous page, `gg`/`G` first and last page, `12G` (or `12gg`) page 12, `+`/`-` zoom, `=` fit width. Counts work (`3j`). Without Vim keys: arrows, `Page Up`/`Page Down`, `Space`/`Shift+Space`, `Home`/`End` for the first and last page, and `+`/`-`/`=` for zoom. |
 | Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ▾ menu. Settings can also format on every save. See [Formatter](#formatter). |
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
 | History | **History** lists every version by day, with its branches and tags. Select one to see its diff and whether it is signed, then **Restore** it, **Download** it as a zip, **Tag** it or **Branch from here**. A restore never loses anything: the current state is committed first. |
@@ -61,6 +62,8 @@ omatex --list          print all projects
 Everything is saved automatically (700 ms after the last edit) and committed when you leave a project or close the window.
 
 ## Vim
+
+Vim key bindings are on by default, in the editor, the project list and the PDF viewer. To turn them off (or on again), use **Vim key bindings** in Settings → **Editor**. Before they go on, OmaTeX asks you one question, "How do you quit Vim?" (`Esc`, then `:q` and `Enter`), so nobody ends up stuck in normal mode. A wrong answer explains the right one and leaves them off. Without them, everything uses the usual keys; see [Without Vim](#without-vim).
 
 The editor uses its own Vim engine. It supports:
 
@@ -88,6 +91,25 @@ The editor uses its own Vim engine. It supports:
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
   - `Ctrl+V` pastes in insert mode and on the command line; in normal mode it starts a block selection. `Ctrl+Shift+V` pastes anywhere.
   - `Ctrl+C` in visual mode copies.
+
+## Without Vim
+
+With **Vim key bindings** off, the editor has no modes: it is always ready for typing, like most editors. The status line shows no mode.
+
+| Keys | What they do |
+|---|---|
+| Arrows, `Home`, `End`, `Page Up`, `Page Down` | Move. `Home` goes to the first non-blank character, then to the start of the line. Left and Right go on to the next or previous line. |
+| `Shift` + any of those | Select. Typing, `Backspace`, `Delete` or a paste replace the selection. |
+| `Ctrl+Left` / `Ctrl+Right` | Move by words (`Shift` too to select). `Ctrl+Home` / `Ctrl+End` go to the start and end of the file. |
+| `Ctrl+Backspace` / `Ctrl+Delete` | Delete the word before or after the cursor. |
+| `Ctrl+A` | Select everything. |
+| `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Copy, cut, paste. With nothing selected, copy and cut take the whole line. |
+| `Ctrl+Z`, `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo and redo, a word at a time. |
+| `Ctrl+F`, `F3`, `Shift+F3` | Find, next match, previous match. `Enter` jumps to the match; `Esc` closes the find box. |
+| `Tab` / `Shift+Tab` | On a selection of several lines: indent or outdent them. Otherwise completion, [tab macros](#tab-macros) and indentation work as in insert mode. |
+| Mouse | Click to place the cursor, drag or `Shift+click` to select, double-click to select a word. |
+
+Completion, closing brackets, tab macros, breaking lines while typing and spell checking all work the same. `Ctrl+S` saves and compiles.
 
 ## Block selection (Ctrl-v)
 
@@ -234,7 +256,28 @@ The indent width is the editor's (Settings, or `:set sw=4`). `:set noet` indents
 
 ## Home screen keys
 
-`j`/`k` move, `Enter`/`o` open, `p` pins or unpins, `/` searches, `n` creates a new project, `i` imports a `.zip`. Right-click a project for every action (pin, rename, tags, copy, save as template, downloads, open folder, archive, trash).
+Press `?` (or `F1`) on the project list to see these keys.
+
+With Vim keys:
+
+| Keys | What they do |
+|---|---|
+| `j` / `k` (or the arrows) | Move down and up; counts work (`3j`). |
+| `gg`, `G`, `5G` | First, last, fifth project. |
+| `Ctrl-d` / `Ctrl-u`, `Ctrl-f` / `Ctrl-b` | Half a page, a page. |
+| `Enter`, `o`, `l` | Open. |
+| `/` | Search. `Esc` leaves the search box and clears it. |
+| `n`, `i` | New project, import a `.zip`. |
+| `p` | Pin or unpin. |
+| `r`, `t`, `yy` | Rename, edit tags, make a copy. |
+| `a` | Archive or unarchive. |
+| `dd` (or `Delete`) | Move to the trash. |
+| `u`, `D` | In the trash: restore, delete forever (after asking). |
+| `gt` / `gT` | Next and previous page: All Projects, Archived, Trash, Templates, References. |
+
+Without Vim keys: arrows, `Home`/`End`, `Page Up`/`Page Down`, `Enter` to open, `Ctrl+F` to search, `Ctrl+N` for a new project, `Ctrl+O` to import, `F2` to rename, and `Delete` to move to the trash (in the trash, to delete forever).
+
+Right-click a project for every action (pin, rename, tags, copy, save as template, downloads, open folder, archive, trash).
 
 ## Pinning projects
 

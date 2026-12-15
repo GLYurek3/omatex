@@ -116,6 +116,85 @@ impl EditorView {
         self.pending_scroll_to = Some(ScrollTo::Center);
     }
 
+    /// The plain editor's keys (Vim bindings off): Shift selects, Ctrl
+    /// moves by words and runs the usual shortcuts.
+    fn translate_plain(events: &[egui::Event]) -> Vec<Key> {
+        use super::vim::{Move, Plain};
+        let mut keys = Vec::new();
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) | egui::Event::Ime(egui::ImeEvent::Commit(t)) => {
+                    keys.extend(t.chars().filter(|c| !c.is_control()).map(Key::Char))
+                }
+                egui::Event::Paste(t) => keys.push(Key::Paste(t.clone())),
+                egui::Event::Copy => keys.push(Key::Plain(Plain::Copy)),
+                egui::Event::Cut => keys.push(Key::Plain(Plain::Cut)),
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    use egui::Key as K;
+                    let ctrl = modifiers.ctrl && !modifiers.alt;
+                    let select = modifiers.shift;
+                    let mv = |to: Move| Some(Key::Plain(Plain::Move { to, select }));
+                    let k = match key {
+                        K::ArrowLeft if ctrl => mv(Move::WordLeft),
+                        K::ArrowRight if ctrl => mv(Move::WordRight),
+                        K::Home if ctrl => mv(Move::DocStart),
+                        K::End if ctrl => mv(Move::DocEnd),
+                        K::Backspace if ctrl => Some(Key::Plain(Plain::DeleteWordBack)),
+                        K::Delete if ctrl => Some(Key::Plain(Plain::DeleteWordFwd)),
+                        K::OpenBracket if ctrl => Some(Key::Esc),
+                        K::A if ctrl => Some(Key::Plain(Plain::SelectAll)),
+                        K::Z if ctrl && modifiers.shift => Some(Key::Plain(Plain::Redo)),
+                        K::Z if ctrl => Some(Key::Plain(Plain::Undo)),
+                        K::Y if ctrl => Some(Key::Plain(Plain::Redo)),
+                        K::F if ctrl => Some(Key::Plain(Plain::Find)),
+                        K::V if ctrl => read_clipboard().filter(|t| !t.is_empty()).map(Key::Paste),
+                        _ if ctrl => {
+                            let name = key.name();
+                            name.chars()
+                                .next()
+                                .filter(|_| {
+                                    name.len() == 1 && name.chars().all(|c| c.is_ascii_alphabetic())
+                                })
+                                .map(|c| Key::Ctrl(c.to_ascii_lowercase()))
+                        }
+                        K::F3 => Some(Key::Plain(Plain::FindNext(!modifiers.shift))),
+                        K::ArrowLeft if select => mv(Move::Left),
+                        K::ArrowRight if select => mv(Move::Right),
+                        K::ArrowUp if select => mv(Move::Up),
+                        K::ArrowDown if select => mv(Move::Down),
+                        K::Home if select => mv(Move::LineStart),
+                        K::End if select => mv(Move::LineEnd),
+                        K::PageUp if select => mv(Move::PageUp),
+                        K::PageDown if select => mv(Move::PageDown),
+                        K::Escape => Some(Key::Esc),
+                        K::Enter => Some(Key::Enter),
+                        K::Backspace => Some(Key::Backspace),
+                        K::Tab if modifiers.shift => Some(Key::BackTab),
+                        K::Tab => Some(Key::Tab),
+                        K::Delete => Some(Key::Delete),
+                        K::ArrowLeft => Some(Key::Left),
+                        K::ArrowRight => Some(Key::Right),
+                        K::ArrowUp => Some(Key::Up),
+                        K::ArrowDown => Some(Key::Down),
+                        K::Home => Some(Key::Home),
+                        K::End => Some(Key::End),
+                        K::PageUp => Some(Key::PageUp),
+                        K::PageDown => Some(Key::PageDown),
+                        _ => None,
+                    };
+                    keys.extend(k);
+                }
+                _ => {}
+            }
+        }
+        keys
+    }
+
     fn translate(events: &[egui::Event], mode: Mode) -> Vec<Key> {
         let mut keys = Vec::new();
         for ev in events {
@@ -346,6 +425,8 @@ impl EditorView {
             edited: false,
             focused: false,
         };
+        // Turning Vim on or off changes the mode.
+        vim.settle(buf);
         let rect = ui.available_rect_before_wrap();
         let resp = ui.interact(rect, self.id, Sense::click_and_drag());
         ui.allocate_rect(rect, Sense::hover());
@@ -424,7 +505,11 @@ impl EditorView {
         }
         if focused {
             let events = ui.input(|i| i.events.clone());
-            let keys = Self::translate(&events, vim.mode());
+            let keys = if vim.opts.vim {
+                Self::translate(&events, vim.mode())
+            } else {
+                Self::translate_plain(&events)
+            };
             if !keys.is_empty() {
                 // Typing wins over the mouse: a press still held now (or a
                 // release that never arrived) is ignored.
@@ -523,6 +608,13 @@ impl EditorView {
             if resp.double_clicked() {
                 let pos = pos_at(self, ui, buf, p);
                 vim.select_word_at(buf, pos);
+            } else if (mouse_clicked || resp.drag_started())
+                && !vim.opts.vim
+                && ui.input(|i| i.modifiers.shift)
+            {
+                // Shift+click extends the plain editor's selection.
+                let pos = pos_at(self, ui, buf, p);
+                vim.drag(buf, pos);
             } else if mouse_clicked || resp.drag_started() {
                 let pos = pos_at(self, ui, buf, p);
                 vim.click(buf, pos);
@@ -631,17 +723,20 @@ impl EditorView {
         }
 
         // A macro place's default text shows as selected: typing replaces it.
+        // So does the plain editor's selection (`[start, end)`).
         let sel = vim.selection().or_else(|| {
-            vim.snippet_default().map(|(s, e)| super::vim::Selection {
-                start: s,
-                end: if e.col > 0 {
-                    Pos::new(e.line, e.col - 1)
-                } else {
-                    Pos::new(e.line - 1, buf.line_len(e.line - 1))
-                },
-                linewise: false,
-                block: None,
-            })
+            vim.plain_selection()
+                .or_else(|| vim.snippet_default())
+                .map(|(s, e)| super::vim::Selection {
+                    start: s,
+                    end: if e.col > 0 {
+                        Pos::new(e.line, e.col - 1)
+                    } else {
+                        Pos::new(e.line - 1, buf.line_len(e.line - 1))
+                    },
+                    linewise: false,
+                    block: None,
+                })
         });
         let mode = vim.mode();
         let search_re = vim.highlight_regex();
@@ -1965,6 +2060,76 @@ mod typing_mouse_tests {
             r.buf.line_string(1).contains("ZY"),
             "{:?}",
             r.buf.line_string(1)
+        );
+    }
+}
+
+#[cfg(test)]
+mod plain_key_tests {
+    use super::*;
+    use crate::editor::vim::{Move, Plain};
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn without_vim_keys_mean_what_they_mean_in_other_editors() {
+        use egui::{Key as K, Modifiers as M};
+        let mv = |to, select| Key::Plain(Plain::Move { to, select });
+        let keys = EditorView::translate_plain(&[
+            press(K::ArrowLeft, M::SHIFT),
+            press(K::ArrowRight, M::CTRL),
+            press(K::ArrowLeft, M::CTRL | M::SHIFT),
+            press(K::End, M::CTRL),
+            press(K::Home, M::SHIFT),
+            press(K::ArrowDown, M::NONE),
+            press(K::A, M::CTRL),
+            press(K::Z, M::CTRL),
+            press(K::Z, M::CTRL | M::SHIFT),
+            press(K::Y, M::CTRL),
+            press(K::F, M::CTRL),
+            press(K::F3, M::NONE),
+            press(K::F3, M::SHIFT),
+            press(K::Backspace, M::CTRL),
+            press(K::Escape, M::NONE),
+            egui::Event::Copy,
+            egui::Event::Cut,
+            egui::Event::Paste("p".into()),
+            egui::Event::Text("x".into()),
+            // Completion keys still reach the engine.
+            press(K::N, M::CTRL),
+        ]);
+        assert_eq!(
+            keys,
+            vec![
+                mv(Move::Left, true),
+                mv(Move::WordRight, false),
+                mv(Move::WordLeft, true),
+                mv(Move::DocEnd, false),
+                mv(Move::LineStart, true),
+                Key::Down,
+                Key::Plain(Plain::SelectAll),
+                Key::Plain(Plain::Undo),
+                Key::Plain(Plain::Redo),
+                Key::Plain(Plain::Redo),
+                Key::Plain(Plain::Find),
+                Key::Plain(Plain::FindNext(true)),
+                Key::Plain(Plain::FindNext(false)),
+                Key::Plain(Plain::DeleteWordBack),
+                Key::Esc,
+                Key::Plain(Plain::Copy),
+                Key::Plain(Plain::Cut),
+                Key::Paste("p".into()),
+                Key::Char('x'),
+                Key::Ctrl('n'),
+            ]
         );
     }
 }

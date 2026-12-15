@@ -204,8 +204,19 @@ impl Buffer {
         self.changed_since_checkpoint = false;
     }
 
-    /// Undo the most recent change. Returns the cursor to restore.
+    /// Undo the most recent change. Returns the cursor to restore, on a
+    /// character (as Vim's Normal mode wants).
     pub fn undo(&mut self, cursor: Pos) -> Option<Pos> {
+        self.undo_to(cursor, false)
+    }
+
+    pub fn redo(&mut self, cursor: Pos) -> Option<Pos> {
+        self.redo_to(cursor, false)
+    }
+
+    /// Undo; the cursor may come back at the end of a line (`allow_eol`),
+    /// as an editor that is always typing wants.
+    pub fn undo_to(&mut self, cursor: Pos, allow_eol: bool) -> Option<Pos> {
         // Drop a trailing checkpoint that recorded no change.
         while let Some(top) = self.undo.last() {
             let same = top.lines.len() == self.lines.len()
@@ -227,10 +238,10 @@ impl Buffer {
         });
         self.changed_since_checkpoint = false;
         self.bump();
-        Some(self.clamp(snap.cursor, false))
+        Some(self.clamp(snap.cursor, allow_eol))
     }
 
-    pub fn redo(&mut self, cursor: Pos) -> Option<Pos> {
+    pub fn redo_to(&mut self, cursor: Pos, allow_eol: bool) -> Option<Pos> {
         let snap = self.redo.pop()?;
         self.undo.push(Snapshot {
             lines: std::mem::replace(&mut self.lines, snap.lines),
@@ -238,7 +249,7 @@ impl Buffer {
         });
         self.changed_since_checkpoint = false;
         self.bump();
-        Some(self.clamp(snap.cursor, false))
+        Some(self.clamp(snap.cursor, allow_eol))
     }
 
     fn bump(&mut self) {

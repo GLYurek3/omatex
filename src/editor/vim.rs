@@ -48,6 +48,8 @@ pub enum Key {
     Paste(String),
     /// Shift+Tab.
     BackTab,
+    /// A key of the plain editor (Vim key bindings off).
+    Plain(Plain),
     /// An expanded Tab macro, recorded so that `.` repeats it: delete
     /// `remove_before` characters (the trigger) before the cursor and
     /// insert the expansion `body`.
@@ -65,6 +67,45 @@ pub enum Key {
         before: String,
         after: String,
     },
+}
+
+/// Where a cursor key goes in the plain editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Move {
+    Left,
+    Right,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    PageUp,
+    PageDown,
+    WordLeft,
+    WordRight,
+    DocStart,
+    DocEnd,
+}
+
+/// The plain editor's keys: what Vim does with modes, it does with Ctrl and
+/// Shift, like most editors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plain {
+    /// An arrow, Home, End, Page key (with Ctrl: by words, or to the start
+    /// or end of the file). `select` (Shift) extends the selection.
+    Move {
+        to: Move,
+        select: bool,
+    },
+    SelectAll,
+    Undo,
+    Redo,
+    Copy,
+    Cut,
+    Find,
+    /// F3, and Shift+F3 (`false`) back.
+    FindNext(bool),
+    DeleteWordBack,
+    DeleteWordFwd,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -133,6 +174,9 @@ pub struct Opts {
     pub spell: bool,
     /// Typing past this column breaks the line (`:set tw=N`); 0 is off.
     pub textwidth: usize,
+    /// Vim key bindings. Off, the editor has no modes: it is always ready
+    /// for typing, and selects with Shift and the mouse.
+    pub vim: bool,
 }
 
 impl Default for Opts {
@@ -149,6 +193,7 @@ impl Default for Opts {
             autocomplete: true,
             spell: true,
             textwidth: 0,
+            vim: true,
         }
     }
 }
@@ -399,6 +444,13 @@ pub struct Vim {
     snippets: Vec<snippet::Active>,
     /// The default text of the place the cursor is in: typing replaces it.
     snip_default: Option<(Pos, Pos)>,
+    /// The plain editor's selection: from here to the cursor.
+    plain_anchor: Option<Pos>,
+    /// When the plain editor last typed: a pause starts a new undo step.
+    plain_typed: Option<std::time::Instant>,
+    /// The plain editor was on as of the last key, so turning Vim on can
+    /// leave its insert mode.
+    was_plain: bool,
     /// The spell checker, once loaded (`None` while loading or turned off).
     pub spell: Option<std::rc::Rc<crate::spell::Spell>>,
     /// The open file is prose worth checking (TeX source).
@@ -1208,6 +1260,9 @@ impl Vim {
             macros: Default::default(),
             snippets: Vec::new(),
             snip_default: None,
+            plain_anchor: None,
+            plain_typed: None,
+            was_plain: false,
             spell: None,
             spell_file: false,
             spell_states: Default::default(),
@@ -1282,6 +1337,10 @@ impl Vim {
     }
 
     pub fn selection(&self) -> Option<Selection> {
+        if !self.opts.vim {
+            // The plain editor's selection is `plain_selection`.
+            return None;
+        }
         match self.mode {
             Mode::VisualBlock => {
                 let (top, bot, left, right) = self.block();
@@ -1379,12 +1438,24 @@ impl Vim {
         if allow_eol {
             buf_checkpoint_hint(&mut self.insert);
         }
+        // A click ends the plain editor's selection and its typing run.
+        self.plain_anchor = None;
+        self.plain_typed = None;
         self.block_insert = None;
         self.cursor = buf.clamp(p, allow_eol);
         self.want_col = self.cursor.col;
     }
 
     pub fn drag(&mut self, buf: &Buffer, p: Pos) {
+        if !self.opts.vim {
+            let p = buf.clamp(p, true);
+            if self.plain_anchor.is_none() {
+                self.plain_anchor = Some(self.cursor);
+            }
+            self.cursor = p;
+            self.want_col = p.col;
+            return;
+        }
         let p = buf.clamp(p, false);
         if p == self.cursor && self.mode != Mode::Visual {
             return;
@@ -1405,6 +1476,26 @@ impl Vim {
 
     pub fn select_word_at(&mut self, buf: &Buffer, p: Pos) {
         self.click(buf, p);
+        if !self.opts.vim {
+            // The word under the pointer, cursor after it.
+            let line = buf.line(self.cursor.line);
+            let at = self.cursor.col.min(line.len().saturating_sub(1));
+            if let Some(&ch) = line.get(at) {
+                let k = plain_class(ch);
+                let mut s = at;
+                while s > 0 && plain_class(line[s - 1]) == k {
+                    s -= 1;
+                }
+                let mut e = at + 1;
+                while e < line.len() && plain_class(line[e]) == k {
+                    e += 1;
+                }
+                self.plain_anchor = Some(Pos::new(self.cursor.line, s));
+                self.cursor = Pos::new(self.cursor.line, e);
+                self.want_col = e;
+            }
+            return;
+        }
         if let Some((s, e)) = self.text_object(buf, TextObj::Word(false, false), 1)
             && e > s
         {
@@ -1435,6 +1526,22 @@ impl Vim {
     }
 
     fn key(&mut self, buf: &mut Buffer, key: Key, clip: &mut dyn FnMut() -> Option<String>) {
+        self.settle(buf);
+        if !self.opts.vim {
+            if !(self.spell_menu.is_some() && self.spell_menu_key(buf, &key)) {
+                if self.mode == Mode::Command {
+                    self.command_key(buf, key, clip);
+                } else {
+                    self.plain_key(buf, key, clip);
+                }
+            }
+            self.settle(buf);
+            return;
+        }
+        self.vim_key(buf, key, clip);
+    }
+
+    fn vim_key(&mut self, buf: &mut Buffer, key: Key, clip: &mut dyn FnMut() -> Option<String>) {
         if self.spell_menu.is_some() && self.spell_menu_key(buf, &key) {
             return;
         }
@@ -3584,6 +3691,405 @@ impl Vim {
         }
     }
 
+    // ------------------------------------------------------------ plain editor
+
+    /// The plain editor's selection, `[start, end)`.
+    pub fn plain_selection(&self) -> Option<(Pos, Pos)> {
+        let a = self.plain_anchor?;
+        if self.opts.vim || a == self.cursor {
+            return None;
+        }
+        Some(if a < self.cursor {
+            (a, self.cursor)
+        } else {
+            (self.cursor, a)
+        })
+    }
+
+    /// Keep the mode in step with `opts.vim`: the plain editor is always
+    /// typing (or in its find box); with Vim back on it starts in Normal
+    /// mode.
+    pub fn settle(&mut self, buf: &Buffer) {
+        if self.opts.vim {
+            if self.was_plain {
+                self.was_plain = false;
+                self.plain_anchor = None;
+                self.plain_typed = None;
+                if matches!(self.mode, Mode::Insert | Mode::Replace) {
+                    self.finish_insert_plain(buf);
+                }
+            }
+            return;
+        }
+        self.was_plain = true;
+        // A `:` line left open when Vim went off: the plain editor only
+        // has its find box.
+        if self.mode == Mode::Command && self.cmd_kind == CmdKind::Ex {
+            self.cmdline.clear();
+            self.mode = Mode::Normal;
+        }
+        if !matches!(self.mode, Mode::Insert | Mode::Command) {
+            self.pending.clear();
+            self.block_insert = None;
+            self.cursor = buf.clamp(self.cursor, true);
+            self.start_insert(1, None);
+        }
+    }
+
+    fn plain_key(&mut self, buf: &mut Buffer, key: Key, clip: &mut dyn FnMut() -> Option<String>) {
+        let menu_picked = self
+            .completion
+            .as_ref()
+            .is_some_and(|m| m.selected.is_some());
+        // Typing over a selection replaces it.
+        if let Some((s, e)) = self.plain_selection() {
+            let multi = s.line != e.line;
+            match &key {
+                Key::Tab | Key::BackTab if multi => {
+                    self.plain_indent(buf, s, e, key == Key::Tab);
+                    return;
+                }
+                Key::Char(_)
+                | Key::Enter
+                | Key::Tab
+                | Key::Paste(_)
+                | Key::Backspace
+                | Key::Delete
+                | Key::Ctrl('h')
+                | Key::Ctrl('w')
+                | Key::Plain(Plain::DeleteWordBack | Plain::DeleteWordFwd | Plain::Cut) => {
+                    if key == Key::Plain(Plain::Cut) {
+                        self.effects.push(Effect::Clipboard(buf.text_range(s, e)));
+                    }
+                    buf.checkpoint(self.cursor);
+                    self.plain_delete(buf, s, e);
+                    self.plain_typed = Some(std::time::Instant::now());
+                    if !matches!(key, Key::Char(_) | Key::Enter | Key::Tab | Key::Paste(_)) {
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let to = match key {
+            Key::Left => Some(Move::Left),
+            Key::Right => Some(Move::Right),
+            Key::Up => Some(Move::Up),
+            Key::Down => Some(Move::Down),
+            Key::Home => Some(Move::LineStart),
+            Key::End => Some(Move::LineEnd),
+            Key::PageUp => Some(Move::PageUp),
+            Key::PageDown => Some(Move::PageDown),
+            _ => None,
+        };
+        if let Some(to) = to {
+            // Once an item is picked, the arrows drive the completion menu.
+            if menu_picked && !matches!(key, Key::Left | Key::Right | Key::Home | Key::End) {
+                self.insert_key(buf, key);
+            } else {
+                self.plain_move(buf, to, false);
+            }
+            return;
+        }
+        match key {
+            Key::Plain(Plain::Move { to, select }) => self.plain_move(buf, to, select),
+            Key::Esc | Key::Ctrl('c') | Key::Ctrl('[') => {
+                self.completion = None;
+                self.spell_menu = None;
+                self.plain_anchor = None;
+                self.end_snippets();
+            }
+            Key::Plain(Plain::SelectAll) => {
+                self.completion = None;
+                self.plain_anchor = Some(Pos::new(0, 0));
+                let last = buf.last_line();
+                self.cursor = Pos::new(last, buf.line_len(last));
+                self.want_col = self.cursor.col;
+            }
+            Key::Plain(p @ (Plain::Undo | Plain::Redo)) => {
+                self.completion = None;
+                self.end_snippets();
+                self.plain_anchor = None;
+                self.plain_typed = None;
+                let to = if p == Plain::Undo {
+                    buf.undo_to(self.cursor, true)
+                } else {
+                    buf.redo_to(self.cursor, true)
+                };
+                match to {
+                    Some(c) => {
+                        self.cursor = buf.clamp(c, true);
+                        self.want_col = self.cursor.col;
+                    }
+                    None => self.set_message(
+                        if p == Plain::Undo {
+                            "Nothing to undo"
+                        } else {
+                            "Nothing to redo"
+                        },
+                        false,
+                    ),
+                }
+                self.insert.keys.clear();
+            }
+            Key::Plain(Plain::Copy) if self.plain_selection().is_some() => {
+                let (s, e) = self.plain_selection().unwrap();
+                self.effects.push(Effect::Clipboard(buf.text_range(s, e)));
+            }
+            Key::Plain(Plain::Copy | Plain::Cut) => {
+                // Without a selection: the whole line.
+                let l = self.cursor.line;
+                let mut text = buf.line_string(l);
+                text.push('\n');
+                self.effects.push(Effect::Clipboard(text));
+                if key == Key::Plain(Plain::Cut) {
+                    buf.checkpoint(self.cursor);
+                    let last = buf.last_line();
+                    if l < last {
+                        buf.delete(Pos::new(l, 0), Pos::new(l + 1, 0));
+                    } else if l > 0 {
+                        buf.delete(
+                            Pos::new(l - 1, buf.line_len(l - 1)),
+                            Pos::new(l, buf.line_len(l)),
+                        );
+                    } else {
+                        buf.delete(Pos::new(0, 0), Pos::new(0, buf.line_len(0)));
+                    }
+                    let l = l.min(buf.last_line());
+                    self.cursor = Pos::new(l, 0);
+                    self.want_col = 0;
+                    self.plain_typed = None;
+                    self.completion = None;
+                }
+            }
+            Key::Plain(Plain::Find) => {
+                self.completion = None;
+                self.plain_anchor = None;
+                self.cmd_from_visual = false;
+                self.cmdline.clear();
+                self.cmd_kind = CmdKind::SearchFwd;
+                self.mode = Mode::Command;
+                self.history_idx = None;
+            }
+            Key::Plain(Plain::FindNext(fwd)) => {
+                self.completion = None;
+                self.plain_anchor = None;
+                self.plain_typed = None;
+                // Vim's `n` and `N`, from Normal mode.
+                self.mode = Mode::Normal;
+                self.cursor = buf.clamp(self.cursor, false);
+                self.vim_key(buf, Key::Char(if fwd { 'n' } else { 'N' }), clip);
+                self.settle(buf);
+            }
+            Key::Plain(Plain::DeleteWordBack | Plain::DeleteWordFwd) => {
+                let back = key == Key::Plain(Plain::DeleteWordBack);
+                let c = self.cursor;
+                let to = self.plain_target(
+                    buf,
+                    if back {
+                        Move::WordLeft
+                    } else {
+                        Move::WordRight
+                    },
+                );
+                if to != c {
+                    buf.checkpoint(c);
+                    let (s, e) = if back { (to, c) } else { (c, to) };
+                    self.plain_delete(buf, s, e);
+                    self.plain_typed = None;
+                }
+            }
+            // Insert-mode keys that make sense here: completion (Ctrl+N,
+            // Ctrl+P, Ctrl+E) and deleting (Ctrl+W, Ctrl+U, Ctrl+H).
+            Key::Ctrl(ch) if !"npewuh".contains(ch) => {}
+            other => {
+                self.plain_undo_step(buf, &other);
+                self.insert_key(buf, other);
+            }
+        }
+    }
+
+    /// Start a new undo step before an edit when typing paused, after a
+    /// move, at a new word, and for line breaks and pastes.
+    fn plain_undo_step(&mut self, buf: &mut Buffer, key: &Key) {
+        let now = std::time::Instant::now();
+        let paused = self
+            .plain_typed
+            .is_none_or(|t| now.duration_since(t).as_secs_f32() > 1.0);
+        let before = self
+            .cursor
+            .col
+            .checked_sub(1)
+            .and_then(|i| buf.line(self.cursor.line).get(i).copied());
+        let new_word = matches!(key, Key::Char(c) if c.is_whitespace())
+            && before.is_some_and(|b| !b.is_whitespace());
+        if paused || new_word || matches!(key, Key::Enter | Key::Paste(_)) {
+            buf.checkpoint(self.cursor);
+            // Nothing in the plain editor repeats an insert: keep the
+            // session small.
+            self.insert.keys.clear();
+            self.insert.count = 1;
+        }
+        self.plain_typed = Some(now);
+    }
+
+    fn plain_delete(&mut self, buf: &mut Buffer, s: Pos, e: Pos) {
+        buf.delete(s, e);
+        self.cursor = buf.clamp(s, true);
+        self.want_col = self.cursor.col;
+        self.plain_anchor = None;
+        self.completion = None;
+        self.snip_default = None;
+    }
+
+    /// Tab and Shift+Tab on a selection of several lines: indent them.
+    fn plain_indent(&mut self, buf: &mut Buffer, s: Pos, e: Pos, more: bool) {
+        buf.checkpoint(self.cursor);
+        self.completion = None;
+        let last = if e.col == 0 && e.line > s.line {
+            e.line - 1
+        } else {
+            e.line
+        };
+        let unit = if self.opts.expandtab {
+            " ".repeat(self.opts.shiftwidth.max(1))
+        } else {
+            "\t".to_string()
+        };
+        for l in s.line..=last {
+            let line = buf.line_string(l);
+            if more {
+                if !line.trim().is_empty() {
+                    buf.set_line(l, &format!("{unit}{line}"));
+                }
+            } else {
+                let cut = if line.starts_with('\t') {
+                    1
+                } else {
+                    line.chars()
+                        .take(self.opts.shiftwidth.max(1))
+                        .take_while(|c| *c == ' ')
+                        .count()
+                };
+                if cut > 0 {
+                    buf.set_line(l, &line.chars().skip(cut).collect::<String>());
+                }
+            }
+        }
+        self.plain_anchor = Some(Pos::new(s.line, 0));
+        self.cursor = Pos::new(last, buf.line_len(last));
+        self.want_col = self.cursor.col;
+        self.plain_typed = None;
+    }
+
+    fn plain_move(&mut self, buf: &mut Buffer, to: Move, select: bool) {
+        self.completion = None;
+        let sel = self.plain_selection();
+        if select {
+            if self.plain_anchor.is_none() {
+                self.plain_anchor = Some(self.cursor);
+            }
+        } else {
+            self.plain_anchor = None;
+        }
+        let p = match (sel, to, select) {
+            // Left and Right on a selection go to its edge.
+            (Some((s, _)), Move::Left, false) => s,
+            (Some((_, e)), Move::Right, false) => e,
+            _ => self.plain_target(buf, to),
+        };
+        self.cursor = p;
+        if !matches!(to, Move::Up | Move::Down | Move::PageUp | Move::PageDown) {
+            self.want_col = p.col;
+        }
+        // Moving ends the undo step.
+        buf.checkpoint(self.cursor);
+        self.snip_default = None;
+        self.insert.keys.clear();
+        self.insert.count = 1;
+        self.recording = None;
+        self.plain_typed = None;
+    }
+
+    /// Where a plain-editor move from the cursor lands.
+    fn plain_target(&self, buf: &Buffer, to: Move) -> Pos {
+        let c = buf.clamp(self.cursor, true);
+        let last = buf.last_line();
+        let len = |l: usize| buf.line_len(l);
+        let left = |c: Pos| {
+            if c.col > 0 {
+                Pos::new(c.line, c.col - 1)
+            } else if c.line > 0 {
+                Pos::new(c.line - 1, len(c.line - 1))
+            } else {
+                c
+            }
+        };
+        let right = |c: Pos| {
+            if c.col < len(c.line) {
+                Pos::new(c.line, c.col + 1)
+            } else if c.line < last {
+                Pos::new(c.line + 1, 0)
+            } else {
+                c
+            }
+        };
+        let vertical = |l: usize| Pos::new(l, self.want_col.min(len(l)));
+        let page = self.view_rows.saturating_sub(2).max(1);
+        match to {
+            Move::Left => left(c),
+            Move::Right => right(c),
+            Move::Up if c.line == 0 => Pos::new(0, 0),
+            Move::Up => vertical(c.line - 1),
+            Move::Down if c.line == last => Pos::new(last, len(last)),
+            Move::Down => vertical(c.line + 1),
+            Move::PageUp => vertical(c.line.saturating_sub(page)),
+            Move::PageDown => vertical((c.line + page).min(last)),
+            Move::LineStart => {
+                // First the indentation's end, then the very start.
+                let first = buf.first_non_blank(c.line).min(len(c.line));
+                Pos::new(c.line, if c.col == first { 0 } else { first })
+            }
+            Move::LineEnd => Pos::new(c.line, len(c.line)),
+            Move::DocStart => Pos::new(0, 0),
+            Move::DocEnd => Pos::new(last, len(last)),
+            Move::WordLeft => {
+                if c.col == 0 {
+                    return left(c);
+                }
+                let line = buf.line(c.line);
+                let mut i = c.col;
+                while i > 0 && line[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                if i > 0 {
+                    let k = plain_class(line[i - 1]);
+                    while i > 0 && plain_class(line[i - 1]) == k {
+                        i -= 1;
+                    }
+                }
+                Pos::new(c.line, i)
+            }
+            Move::WordRight => {
+                let line = buf.line(c.line);
+                if c.col >= line.len() {
+                    return right(c);
+                }
+                let mut i = c.col;
+                let k = plain_class(line[i]);
+                if k != 0 {
+                    while i < line.len() && plain_class(line[i]) == k {
+                        i += 1;
+                    }
+                }
+                while i < line.len() && line[i].is_whitespace() {
+                    i += 1;
+                }
+                Pos::new(c.line, i)
+            }
+        }
+    }
+
     // ------------------------------------------------------------ completion
 
     /// The open completion menu, if any.
@@ -4754,6 +5260,17 @@ impl Vim {
     }
 }
 
+/// Word, space or punctuation, for the plain editor's word moves.
+fn plain_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
 fn buf_checkpoint_hint(_s: &mut InsertSession) {
     // Clicking in insert mode starts a new repeatable insert.
     _s.keys.clear();
@@ -4891,6 +5408,46 @@ mod tests {
                             "S-Tab" => Key::BackTab,
                             "Del" => Key::Delete,
                             "lt" => Key::Char('<'),
+                            "Left" => Key::Left,
+                            "Right" => Key::Right,
+                            "Up" => Key::Up,
+                            "Down" => Key::Down,
+                            "Home" => Key::Home,
+                            "End" => Key::End,
+                            // The plain editor's keys.
+                            "SelAll" => Key::Plain(Plain::SelectAll),
+                            "Undo" => Key::Plain(Plain::Undo),
+                            "Redo" => Key::Plain(Plain::Redo),
+                            "Copy" => Key::Plain(Plain::Copy),
+                            "Cut" => Key::Plain(Plain::Cut),
+                            "Find" => Key::Plain(Plain::Find),
+                            "F3" => Key::Plain(Plain::FindNext(true)),
+                            "S-F3" => Key::Plain(Plain::FindNext(false)),
+                            "C-BS" => Key::Plain(Plain::DeleteWordBack),
+                            "C-Del" => Key::Plain(Plain::DeleteWordFwd),
+                            n if n.starts_with("S-")
+                                || n.starts_with("C-S-")
+                                || n == "C-Left"
+                                || n == "C-Right"
+                                || n == "C-Home"
+                                || n == "C-End" =>
+                            {
+                                let select = n.contains("S-");
+                                let to = match n.rsplit('-').next().unwrap() {
+                                    "Left" if n.starts_with("C-") => Move::WordLeft,
+                                    "Right" if n.starts_with("C-") => Move::WordRight,
+                                    "Home" if n.starts_with("C-") => Move::DocStart,
+                                    "End" if n.starts_with("C-") => Move::DocEnd,
+                                    "Left" => Move::Left,
+                                    "Right" => Move::Right,
+                                    "Up" => Move::Up,
+                                    "Down" => Move::Down,
+                                    "Home" => Move::LineStart,
+                                    "End" => Move::LineEnd,
+                                    _ => panic!("unknown key {name}"),
+                                };
+                                Key::Plain(Plain::Move { to, select })
+                            }
                             n if n.starts_with("C-") => Key::Ctrl(n.chars().nth(2).unwrap()),
                             _ => panic!("unknown key {name}"),
                         }
@@ -4912,6 +5469,18 @@ mod tests {
         }
         fn text(&self) -> String {
             self.b.to_string()
+        }
+        /// With Vim key bindings off.
+        fn plain(text: &str) -> Self {
+            let mut t = Self::new(text);
+            t.v.opts.vim = false;
+            t.v.settle(&t.b);
+            t
+        }
+        fn selected(&self) -> Option<String> {
+            self.v
+                .plain_selection()
+                .map(|(s, e)| self.b.text_range(s, e))
         }
         fn cur(&self) -> (usize, usize) {
             (self.v.cursor.line, self.v.cursor.col)
@@ -5890,6 +6459,214 @@ mod tests {
                 .unwrap()
                 .contains("Blorptastic")
         );
+    }
+
+    // ------------------------------------------------------------ plain editor
+
+    #[test]
+    fn without_vim_typing_goes_straight_in_and_esc_stays() {
+        let mut t = T::plain("");
+        assert_eq!(t.v.mode(), Mode::Insert);
+        t.keys("hello<Esc> world<C-c>!");
+        assert_eq!(t.text(), "hello world!");
+        assert_eq!(t.v.mode(), Mode::Insert);
+        // No `:` commands either: it is just a character.
+        t.keys(":q<CR>");
+        assert_eq!(t.text(), "hello world!:q\n");
+    }
+
+    #[test]
+    fn without_vim_shift_selects_and_typing_replaces() {
+        let mut t = T::plain("hello world");
+        t.keys("<S-Right><S-Right><S-Right><S-Right><S-Right>");
+        assert_eq!(t.selected().as_deref(), Some("hello"));
+        // Vim's own selection stays empty: nothing is in Visual mode.
+        assert!(t.v.selection().is_none());
+        t.keys("bye");
+        assert_eq!(t.text(), "bye world");
+        assert_eq!(t.selected(), None);
+        // Backspace removes a selection; an arrow drops it at its edge.
+        t.keys("<S-End>");
+        assert_eq!(t.selected().as_deref(), Some(" world"));
+        t.keys("<Left>");
+        assert_eq!((t.cur(), t.selected()), ((0, 3), None));
+        t.keys("<S-End><BS>");
+        assert_eq!(t.text(), "bye");
+        // Select all, then Delete.
+        t.keys("<CR>more<SelAll>");
+        assert_eq!(t.selected().as_deref(), Some("bye\nmore"));
+        t.keys("<Del>");
+        assert_eq!(t.text(), "");
+    }
+
+    #[test]
+    fn without_vim_selection_across_lines_and_shift_up() {
+        let mut t = T::plain("one\ntwo\nthree");
+        t.keys("<Down><Right><S-Down>");
+        assert_eq!(t.selected().as_deref(), Some("wo\nt"));
+        t.keys("<S-Up><S-Up>");
+        assert_eq!(t.selected().as_deref(), Some("ne\nt"));
+        t.keys("X");
+        assert_eq!(t.text(), "oXwo\nthree");
+    }
+
+    #[test]
+    fn without_vim_arrows_wrap_lines_and_home_toggles() {
+        let mut t = T::plain("ab\n  cd");
+        t.keys("<End><Right>");
+        assert_eq!(t.cur(), (1, 0));
+        t.keys("<Left>");
+        assert_eq!(t.cur(), (0, 2));
+        t.keys("<Down><End><Home>");
+        assert_eq!(t.cur(), (1, 2));
+        t.keys("<Home>");
+        assert_eq!(t.cur(), (1, 0));
+        // Down on the last line goes to its end, Up on the first to its start.
+        t.keys("<Down>");
+        assert_eq!(t.cur(), (1, 4));
+        t.keys("<Up><Up>");
+        assert_eq!(t.cur(), (0, 0));
+    }
+
+    #[test]
+    fn without_vim_ctrl_moves_and_deletes_by_words() {
+        let mut t = T::plain("foo bar\\baz qux");
+        t.keys("<C-Right>");
+        assert_eq!(t.cur(), (0, 4));
+        t.keys("<C-Right>");
+        assert_eq!(t.cur(), (0, 7));
+        t.keys("<C-Right>");
+        assert_eq!(t.cur(), (0, 8));
+        t.keys("<C-Left><C-Left>");
+        assert_eq!(t.cur(), (0, 4));
+        t.keys("<C-S-Right>");
+        assert_eq!(t.selected().as_deref(), Some("bar"));
+        t.keys("<C-End><C-BS>");
+        assert_eq!(t.text(), "foo bar\\baz ");
+        t.keys("<C-Home><C-Del>");
+        assert_eq!(t.text(), "bar\\baz ");
+    }
+
+    #[test]
+    fn without_vim_copy_cut_and_lines() {
+        let mut t = T::plain("a\nb\nc");
+        t.keys("<S-Right><Copy>");
+        assert_eq!(t.clip.as_deref(), Some("a"));
+        assert_eq!(t.text(), "a\nb\nc");
+        // Nothing selected: Cut takes the whole line.
+        t.keys("<Down><Cut>");
+        assert_eq!(t.clip.as_deref(), Some("b\n"));
+        assert_eq!(t.text(), "a\nc");
+        assert_eq!(t.cur(), (1, 0));
+        // The last line too.
+        t.keys("<Cut>");
+        assert_eq!(t.text(), "a");
+        // With a selection, Cut takes it.
+        t.keys("<S-End><Cut>");
+        assert_eq!((t.text().as_str(), t.clip.as_deref()), ("", Some("a")));
+        // Pastes replace the selection.
+        let mut t = T::plain("one two");
+        t.keys("<C-S-Right>");
+        t.v.handle_key(&mut t.b, Key::Paste("1".into()), &mut || None);
+        assert_eq!(t.text(), "1two");
+    }
+
+    #[test]
+    fn without_vim_undo_goes_word_by_word() {
+        let mut t = T::plain("");
+        t.keys("hello world");
+        t.keys("<Undo>");
+        assert_eq!(t.text(), "hello");
+        t.keys("<Undo>");
+        assert_eq!(t.text(), "");
+        t.keys("<Undo>");
+        assert_eq!(t.text(), "");
+        t.keys("<Redo><Redo>");
+        assert_eq!(t.text(), "hello world");
+        // A move ends the step too.
+        t.keys("<Home>X<End>Y<Undo>");
+        assert_eq!(t.text(), "Xhello world");
+        // Undo then typing still works as typing.
+        t.keys("Z");
+        assert_eq!(t.text(), "Xhello worldZ");
+        assert_eq!(t.v.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn without_vim_tab_indents_a_selection_of_lines() {
+        let mut t = T::plain("a\n\nb\nc");
+        t.keys("<S-Down><S-Down><S-Right>");
+        t.keys("<Tab>");
+        assert_eq!(t.text(), "  a\n\n  b\nc");
+        assert_eq!(t.selected().as_deref(), Some("  a\n\n  b"));
+        t.keys("<S-Tab>");
+        assert_eq!(t.text(), "a\n\nb\nc");
+        // On one line, Tab replaces the selection like any typing.
+        t.keys("<Esc><C-End><S-Left><Tab>");
+        assert_eq!(t.text(), "a\n\nb\n  ");
+    }
+
+    #[test]
+    fn without_vim_find_and_find_next() {
+        let mut t = T::plain("cat dog\ndog cat");
+        t.keys("<Find>");
+        assert_eq!(t.v.mode(), Mode::Command);
+        t.keys("dog<CR>");
+        assert_eq!((t.cur(), t.v.mode()), ((0, 4), Mode::Insert));
+        t.keys("<F3>");
+        assert_eq!((t.cur(), t.v.mode()), ((1, 0), Mode::Insert));
+        t.keys("<S-F3>");
+        assert_eq!(t.cur(), (0, 4));
+        // Esc closes the find box and keeps typing.
+        t.keys("<Find>x<Esc>!");
+        assert_eq!(t.v.mode(), Mode::Insert);
+        assert_eq!(t.text(), "cat !dog\ndog cat");
+    }
+
+    #[test]
+    fn without_vim_tab_macros_still_expand() {
+        let mut t = T::plain("");
+        t.v.macros = std::rc::Rc::new(snippet::defaults());
+        t.keys("fra<Tab>1<Tab>2");
+        assert_eq!(t.text(), "\\frac{1}{2}");
+    }
+
+    #[test]
+    fn without_vim_the_mouse_selects() {
+        let mut t = T::plain("one two\nthree");
+        t.v.click(&t.b, Pos::new(0, 4));
+        t.v.drag(&t.b, Pos::new(1, 2));
+        assert_eq!(t.selected().as_deref(), Some("two\nth"));
+        assert_eq!(t.v.mode(), Mode::Insert);
+        t.v.click(&t.b, Pos::new(0, 1));
+        assert_eq!(t.selected(), None);
+        t.v.select_word_at(&t.b, Pos::new(1, 2));
+        assert_eq!(t.selected().as_deref(), Some("three"));
+        t.keys("4");
+        assert_eq!(t.text(), "one two\n4");
+    }
+
+    #[test]
+    fn turning_vim_on_and_off_changes_the_mode() {
+        let mut t = T::plain("abc");
+        t.keys("<End>");
+        assert_eq!(t.cur(), (0, 3));
+        // On: Normal mode, the cursor back on a character.
+        t.v.opts.vim = true;
+        t.keys("x");
+        assert_eq!((t.text().as_str(), t.v.mode()), ("ab", Mode::Normal));
+        // Off again, from Visual mode: straight to typing.
+        t.keys("0v");
+        t.v.opts.vim = false;
+        t.keys("z");
+        assert_eq!((t.text().as_str(), t.v.mode()), ("zab", Mode::Insert));
+        // And from a half-typed `:` command.
+        t.v.opts.vim = true;
+        t.keys("<Esc>:wq");
+        t.v.opts.vim = false;
+        t.keys("!");
+        assert_eq!(t.v.mode(), Mode::Insert);
+        assert_eq!(t.text(), "z!ab");
     }
 }
 

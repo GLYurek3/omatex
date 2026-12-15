@@ -459,6 +459,8 @@ impl Workspace {
         self.vim.opts.complete = s.tab_complete;
         self.vim.opts.autocomplete = s.complete_while_typing;
         self.vim.opts.spell = s.spell_check;
+        self.vim.opts.vim = s.vim_mode;
+        self.pdf.vim = s.vim_mode;
         let macros = if s.tab_macros {
             s.macros.clone()
         } else {
@@ -1641,6 +1643,10 @@ impl Workspace {
                 });
         }
 
+        // The PDF takes keys only when nothing sits on top of it.
+        self.pdf.keys_allowed =
+            self.modal.is_none() && !self.git_manager && !*sh.show_settings && !self.refs_open;
+
         // ---------------------------------------------------------------- right pane
         // History takes the PDF's place; with no PDF pane it opens on the right.
         let show_right = layout == Layout::Split || (self.right == RightPane::History && !pdf_only);
@@ -2027,7 +2033,11 @@ impl Workspace {
     fn status_line(&mut self, ui: &mut egui::Ui, c: &Colors, show_stats: bool) {
         let rect = ui.max_rect();
         let mode = self.vim.mode();
+        let plain = !self.vim.opts.vim;
         let (label, color) = match mode {
+            // Without Vim there are no modes, only the find box.
+            Mode::Command if plain => ("FIND", c.warning),
+            _ if plain => ("", c.accent),
             Mode::Normal => ("NORMAL", c.accent),
             Mode::Insert => ("INSERT", c.success),
             Mode::Replace => ("REPLACE", c.error),
@@ -2039,19 +2049,22 @@ impl Workspace {
         ui.horizontal_centered(|ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
             // A solid badge (a disabled button would be drawn faded).
-            egui::Frame::new()
-                .fill(color)
-                .inner_margin(egui::Margin::symmetric(10, 3))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(label)
-                            .strong()
-                            .monospace()
-                            .color(crate::theme::Palette::on(color)),
-                    );
-                });
+            if !label.is_empty() {
+                egui::Frame::new()
+                    .fill(color)
+                    .inner_margin(egui::Margin::symmetric(10, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(label)
+                                .strong()
+                                .monospace()
+                                .color(crate::theme::Palette::on(color)),
+                        );
+                    });
+            }
             if mode == Mode::Command {
                 let prefix = match self.vim.cmd_kind() {
+                    _ if plain => "Find: ",
                     crate::editor::vim::CmdKind::Ex => ":",
                     crate::editor::vim::CmdKind::SearchFwd => "/",
                     crate::editor::vim::CmdKind::SearchBack => "?",
@@ -2528,7 +2541,10 @@ impl Workspace {
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             if self.pdf.has_pdf() {
-                match self.pdf.ui(ui, Color32::WHITE, c.accent) {
+                // On its own (PDF only, or its own window) the PDF has the
+                // keyboard; beside the editor, once it is clicked.
+                let standalone = layout != Layout::Split;
+                match self.pdf.ui(ui, Color32::WHITE, c.accent, standalone) {
                     PdfAction::Jump(file, line) => {
                         // Jumping to the code needs the editor on screen.
                         if layout == Layout::PdfOnly {

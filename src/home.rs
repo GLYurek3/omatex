@@ -67,6 +67,12 @@ pub struct HomeState {
     selected: usize,
     modal: Option<Modal>,
     focus_search: bool,
+    /// Counts and half-typed keys (`gg`, `dd`) of the project list.
+    keys: ListKeys,
+    /// The list of keys is open (`?`).
+    show_keys: bool,
+    /// The keyboard moved the selection: scroll it into view.
+    scroll_to_selected: bool,
     /// Results of a running zip import (picker + unpacking in a thread).
     import_rx: Option<std::sync::mpsc::Receiver<ImportMsg>>,
     /// Projects imported so far in the running batch.
@@ -92,6 +98,9 @@ impl HomeState {
             selected: 0,
             modal: None,
             focus_search: false,
+            keys: ListKeys::default(),
+            show_keys: false,
+            scroll_to_selected: false,
             import_rx: None,
             import_ids: Vec::new(),
         };
@@ -574,7 +583,10 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             .min_size(egui::vec2(ui.available_width(), 30.0));
             if ui
                 .add_enabled(!busy, import_btn)
-                .on_hover_text("Make a project from a .zip, e.g. one downloaded from Overleaf (i)\nYou can also drop .zip files onto this window")
+                .on_hover_text(format!(
+                    "Make a project from a .zip, e.g. one downloaded from Overleaf ({})\nYou can also drop .zip files onto this window",
+                    if sh.settings.vim_mode { "i" } else { "Ctrl+O" }
+                ))
                 .clicked()
             {
                 start_import(st, sh, true, Vec::new());
@@ -694,6 +706,8 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             });
         });
 
+    // The key that opens the list of keys must not close it again.
+    let help_was_open = st.show_keys;
     // ------------------------------------------------------------------ main
     egui::CentralPanel::default_margins()
         .frame(
@@ -702,6 +716,29 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                 .inner_margin(egui::Margin::symmetric(28, 20)),
         )
         .show(ui, |ui| {
+            // Keys, unless a text field, a dialog or Settings has them.
+            let typing = ui.ctx().memory(|m| m.focused().is_some());
+            let mut list_keys = Vec::new();
+            st.scroll_to_selected = false;
+            if !typing && st.modal.is_none() && !*sh.show_settings && !st.show_keys {
+                let events = ui.input(|i| i.events.clone());
+                for k in st.keys.parse(&events, sh.settings.vim_mode) {
+                    match k {
+                        ListKey::NextFilter | ListKey::PrevFilter => {
+                            let at = FILTER_CYCLE
+                                .iter()
+                                .position(|f| *f == st.filter)
+                                .unwrap_or(0);
+                            let n = FILTER_CYCLE.len();
+                            let to = if k == ListKey::NextFilter { at + 1 } else { at + n - 1 };
+                            st.filter = FILTER_CYCLE[to % n].clone();
+                            st.selected = 0;
+                        }
+                        ListKey::Help => st.show_keys = true,
+                        other => list_keys.push(other),
+                    }
+                }
+            }
             if st.filter == Filter::Templates {
                 templates_ui(st, ui, sh, &c);
                 return;
@@ -749,7 +786,11 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             ui.add_space(8.0);
             let search = ui.add(
                 egui::TextEdit::singleline(&mut st.search)
-                    .hint_text("🔍  Search projects and tags   ( / )")
+                    .hint_text(if sh.settings.vim_mode {
+                        "🔍  Search projects and tags   ( / )"
+                    } else {
+                        "🔍  Search projects and tags   ( Ctrl+F )"
+                    })
                     .desired_width(f32::INFINITY),
             );
             if st.focus_search {
@@ -771,48 +812,121 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             }
 
             // Keyboard navigation (only when no text field has focus).
-            let typing = ui.ctx().memory(|m| m.focused().is_some());
-            if !typing && st.modal.is_none() && !*sh.show_settings {
-                let (down, up, enter, slash, n, imp, pin) = ui.input(|i| {
-                    (
-                        i.key_pressed(egui::Key::J) || i.key_pressed(egui::Key::ArrowDown),
-                        i.key_pressed(egui::Key::K) || i.key_pressed(egui::Key::ArrowUp),
-                        i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::O),
-                        i.key_pressed(egui::Key::Slash),
-                        i.key_pressed(egui::Key::N),
-                        i.key_pressed(egui::Key::I),
-                        i.key_pressed(egui::Key::P),
-                    )
-                });
-                if pin
-                    && let Some(p) = list.get(st.selected)
-                    && !p.meta.trashed
-                {
-                    pin_req = Some(p.clone());
+            let last = list.len().saturating_sub(1);
+            for k in list_keys {
+                let cur = list.get(st.selected);
+                let live = cur.filter(|p| !p.meta.trashed);
+                let before = st.selected;
+                match k {
+                    ListKey::Down(n) => st.selected = st.selected.saturating_add(n).min(last),
+                    ListKey::Up(n) => st.selected = st.selected.saturating_sub(n),
+                    ListKey::Top => st.selected = 0,
+                    ListKey::Bottom => st.selected = last,
+                    ListKey::Go(n) => st.selected = n.saturating_sub(1).min(last),
+                    ListKey::Open => {
+                        if let Some(p) = live {
+                            open = Some(p.id.clone());
+                        }
+                    }
+                    ListKey::Search => st.focus_search = true,
+                    ListKey::Escape => {
+                        // Esc clears a search left in the box.
+                        if !st.search.is_empty() {
+                            st.search.clear();
+                            st.selected = 0;
+                        }
+                    }
+                    ListKey::New => {
+                        st.modal = Some(Modal::NewProject {
+                            name: String::new(),
+                            template: "builtin-blank".into(),
+                        });
+                    }
+                    ListKey::Import => start_import(st, sh, true, Vec::new()),
+                    ListKey::Pin => {
+                        if let Some(p) = live {
+                            pin_req = Some(p.clone());
+                        }
+                    }
+                    ListKey::Rename => {
+                        if let Some(p) = live {
+                            st.modal = Some(Modal::Rename {
+                                id: p.id.clone(),
+                                name: p.meta.name.clone(),
+                            });
+                        }
+                    }
+                    ListKey::Tags => {
+                        if let Some(p) = live {
+                            st.modal = Some(Modal::Tags {
+                                id: p.id.clone(),
+                                tags: p.meta.tags.clone(),
+                                input: String::new(),
+                            });
+                        }
+                    }
+                    ListKey::Copy => {
+                        if let Some(p) = live {
+                            st.modal = Some(Modal::Copy {
+                                id: p.id.clone(),
+                                name: format!("Copy of {}", p.meta.name),
+                            });
+                        }
+                    }
+                    ListKey::Archive => {
+                        if let Some(p) = live {
+                            let v = !p.meta.archived;
+                            let _ = mutate(sh.store, &p.id, |p| p.meta.archived = v);
+                            sh.toasts.info(if v {
+                                format!("Archived \"{}\"", p.meta.name)
+                            } else {
+                                format!("Moved \"{}\" back to your projects", p.meta.name)
+                            });
+                            changed = true;
+                        }
+                    }
+                    ListKey::Trash => match cur {
+                        // In the trash, Delete deletes for good (after asking).
+                        Some(p) if p.meta.trashed => {
+                            st.modal = Some(Modal::DeleteForever {
+                                id: p.id.clone(),
+                                name: p.meta.name.clone(),
+                            });
+                        }
+                        Some(p) => {
+                            let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = true);
+                            sh.toasts.info(format!(
+                                "Moved \"{}\" to the trash ({} restores it there)",
+                                p.meta.name,
+                                if sh.settings.vim_mode { "u" } else { "the ↺ button" }
+                            ));
+                            changed = true;
+                        }
+                        None => {}
+                    },
+                    ListKey::Restore => {
+                        if let Some(p) = cur.filter(|p| p.meta.trashed) {
+                            let _ = mutate(sh.store, &p.id, |p| p.meta.trashed = false);
+                            sh.toasts.info(format!("Restored \"{}\"", p.meta.name));
+                            changed = true;
+                        }
+                    }
+                    ListKey::DeleteForever => {
+                        if let Some(p) = cur.filter(|p| p.meta.trashed) {
+                            st.modal = Some(Modal::DeleteForever {
+                                id: p.id.clone(),
+                                name: p.meta.name.clone(),
+                            });
+                        }
+                    }
+                    ListKey::NextFilter | ListKey::PrevFilter | ListKey::Help => {}
                 }
-                if imp {
-                    start_import(st, sh, true, Vec::new());
+                if st.selected != before {
+                    st.scroll_to_selected = true;
                 }
-                if down && st.selected + 1 < list.len() {
-                    st.selected += 1;
-                }
-                if up {
-                    st.selected = st.selected.saturating_sub(1);
-                }
-                if enter
-                    && st.filter != Filter::Trash
-                    && let Some(p) = list.get(st.selected)
-                {
-                    open = Some(p.id.clone());
-                }
-                if slash {
-                    st.focus_search = true;
-                }
-                if n {
-                    st.modal = Some(Modal::NewProject {
-                        name: String::new(),
-                        template: "builtin-blank".into(),
-                    });
+                // A modal takes the rest of the keys.
+                if st.modal.is_some() {
+                    break;
                 }
             }
 
@@ -929,10 +1043,11 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                             let pin_w = 22.0;
                             if p.meta.pinned || (!p.meta.trashed && (pointer_in_row || selected)) {
                                 let color = if p.meta.pinned { c.accent } else { c.faint };
+                                let key = if sh.settings.vim_mode { " (p)" } else { "" };
                                 let tip = if p.meta.pinned {
-                                    "Pinned to the top. Click to unpin (p)"
+                                    format!("Pinned to the top. Click to unpin{key}")
                                 } else {
-                                    "Pin to the top (p)"
+                                    format!("Pin to the top{key}")
                                 };
                                 let (r, pin) =
                                     ui.allocate_exact_size(egui::vec2(pin_w, 20.0), Sense::click());
@@ -1169,12 +1284,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                         }
                         if selected && !row.rect.is_negative() {
                             // Keep the keyboard selection visible.
-                            if ui.input(|i| {
-                                i.key_pressed(egui::Key::J)
-                                    || i.key_pressed(egui::Key::K)
-                                    || i.key_pressed(egui::Key::ArrowDown)
-                                    || i.key_pressed(egui::Key::ArrowUp)
-                            }) {
+                            if st.scroll_to_selected {
                                 row.scroll_to_me(None);
                             }
                         }
@@ -1184,6 +1294,15 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
 
     if let Some(id) = modals(st, ui.ctx(), sh, &c) {
         open = Some(id);
+    }
+    if st.show_keys {
+        keys_help(
+            ui.ctx(),
+            &c,
+            sh.settings.vim_mode,
+            help_was_open,
+            &mut st.show_keys,
+        );
     }
     if changed {
         st.reload(sh.store);
@@ -1608,18 +1727,38 @@ mod import_ui_tests {
             self.frame_with(dropped, Vec::new())
         }
 
-        /// A frame with a key press.
+        /// A frame with a key press (and, for a letter, its text, as the
+        /// keyboard sends both).
         fn key(&mut self, key: egui::Key) {
-            self.frame_with(
-                Vec::new(),
-                vec![egui::Event::Key {
-                    key,
-                    physical_key: Some(key),
-                    pressed: true,
-                    repeat: false,
-                    modifiers: Default::default(),
-                }],
-            );
+            self.key_with(key, Default::default());
+        }
+
+        fn key_with(&mut self, key: egui::Key, modifiers: egui::Modifiers) {
+            let mut events = vec![egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }];
+            let name = key.name();
+            if name.len() == 1 && !modifiers.ctrl {
+                let t = if modifiers.shift {
+                    name.to_string()
+                } else {
+                    name.to_lowercase()
+                };
+                events.push(egui::Event::Text(t));
+            }
+            self.frame_with(Vec::new(), events);
+            self.frame(Vec::new());
+        }
+
+        /// A frame with typed text, e.g. `3j` or `?`.
+        fn typed(&mut self, text: &str) {
+            for ch in text.chars() {
+                self.frame_with(Vec::new(), vec![egui::Event::Text(ch.to_string())]);
+            }
             self.frame(Vec::new());
         }
 
@@ -1731,6 +1870,169 @@ mod import_ui_tests {
         assert_eq!(r.refs.search_text(), "knuth n");
         assert!(r.home.modal.is_none());
         assert!(r.home.filter == Filter::References);
+    }
+
+    /// Projects named `names`, the first the newest (so the list shows
+    /// them in this order).
+    fn projects(r: &mut Rig, names: &[&str]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (k, name) in names.iter().enumerate() {
+            let mut p = r.store.create(name, "builtin-blank").unwrap();
+            p.meta.modified = 10_000 - k as i64;
+            p.save_meta().unwrap();
+            ids.push(p.id);
+        }
+        r.home.reload(&r.store);
+        r.frame(Vec::new());
+        ids
+    }
+
+    fn names(r: &Rig) -> Vec<String> {
+        r.home
+            .visible()
+            .iter()
+            .map(|p| p.meta.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn vim_keys_move_count_and_jump_in_the_project_list() {
+        let mut r = Rig::new();
+        let all: Vec<String> = (0..12).map(|i| format!("P{i}")).collect();
+        let refs: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+        projects(&mut r, &refs);
+        assert_eq!(r.home.selected, 0);
+        r.typed("3j");
+        assert_eq!(r.home.selected, 3);
+        r.typed("k");
+        assert_eq!(r.home.selected, 2);
+        r.typed("G");
+        assert_eq!(r.home.selected, 11);
+        r.typed("gg");
+        assert_eq!(r.home.selected, 0);
+        r.typed("5G");
+        assert_eq!(r.home.selected, 4);
+        r.typed("2gg");
+        assert_eq!(r.home.selected, 1);
+        r.key_with(egui::Key::D, egui::Modifiers::CTRL);
+        assert_eq!(r.home.selected, 6);
+        r.key_with(egui::Key::U, egui::Modifiers::CTRL);
+        assert_eq!(r.home.selected, 1);
+        // Past the end stops at the end.
+        r.typed("99j");
+        assert_eq!(r.home.selected, 11);
+        // The usual keys work too.
+        r.key(egui::Key::Home);
+        assert_eq!(r.home.selected, 0);
+        r.key(egui::Key::ArrowDown);
+        assert_eq!(r.home.selected, 1);
+        r.key(egui::Key::End);
+        assert_eq!(r.home.selected, 11);
+        // A half-typed g is dropped by another key.
+        r.typed("gk");
+        assert_eq!(r.home.selected, 11);
+        r.typed("k");
+        assert_eq!(r.home.selected, 10);
+    }
+
+    #[test]
+    fn vim_keys_trash_archive_restore_and_change_pages() {
+        let mut r = Rig::new();
+        projects(&mut r, &["B", "A"]);
+        assert_eq!(names(&r), ["B", "A"]);
+        // dd: to the trash.
+        r.typed("dd");
+        assert_eq!(names(&r), ["A"]);
+        // a: archive.
+        r.typed("a");
+        assert_eq!(names(&r), Vec::<String>::new());
+        // gt: the next page, Archived; a there unarchives.
+        r.typed("gt");
+        assert!(r.home.filter == Filter::Archived);
+        assert_eq!(names(&r), ["A"]);
+        r.typed("a");
+        assert_eq!(names(&r), Vec::<String>::new());
+        // Trash: u restores, D asks before deleting for good.
+        r.typed("gt");
+        assert!(r.home.filter == Filter::Trash);
+        assert_eq!(names(&r), ["B"]);
+        r.typed("D");
+        assert!(matches!(r.home.modal, Some(Modal::DeleteForever { .. })));
+        r.home.modal = None;
+        r.frame(Vec::new());
+        r.typed("u");
+        assert_eq!(names(&r), Vec::<String>::new());
+        // Round the pages and back to All Projects.
+        r.typed("gt");
+        assert!(r.home.filter == Filter::Templates);
+        r.typed("gT");
+        assert!(r.home.filter == Filter::Trash);
+        r.typed("gT");
+        r.typed("gT");
+        assert!(r.home.filter == Filter::All);
+        assert_eq!(names(&r), ["B", "A"]);
+        // yy: make a copy; r: rename; t: tags.
+        r.typed("yy");
+        assert!(matches!(&r.home.modal, Some(Modal::Copy { name, .. }) if name == "Copy of B"));
+        r.home.modal = None;
+        r.frame(Vec::new());
+        r.typed("r");
+        assert!(matches!(&r.home.modal, Some(Modal::Rename { name, .. }) if name == "B"));
+        r.home.modal = None;
+        r.frame(Vec::new());
+        r.typed("t");
+        assert!(matches!(r.home.modal, Some(Modal::Tags { .. })));
+        r.home.modal = None;
+        r.frame(Vec::new());
+        // A dialog takes the keys: j does not move the list behind it.
+        r.typed("n");
+        assert!(matches!(r.home.modal, Some(Modal::NewProject { .. })));
+        r.typed("j");
+        assert_eq!(r.home.selected, 0);
+    }
+
+    #[test]
+    fn question_mark_shows_the_keys() {
+        let mut r = Rig::new();
+        projects(&mut r, &["A", "B"]);
+        r.typed("?");
+        assert!(r.home.show_keys);
+        // While it is open, the list keys wait.
+        r.typed("j");
+        assert_eq!(r.home.selected, 0);
+        assert!(r.home.show_keys);
+        r.typed("?");
+        assert!(!r.home.show_keys);
+        r.key(egui::Key::F1);
+        assert!(r.home.show_keys);
+        r.key(egui::Key::Escape);
+        assert!(!r.home.show_keys);
+    }
+
+    #[test]
+    fn without_vim_the_project_list_uses_the_usual_keys() {
+        let mut r = Rig::new();
+        r.settings.vim_mode = false;
+        projects(&mut r, &["B", "A"]);
+        // Letters do nothing.
+        r.key(egui::Key::J);
+        r.typed("ddG");
+        assert_eq!((r.home.selected, names(&r).len()), (0, 2));
+        r.key(egui::Key::ArrowDown);
+        assert_eq!(r.home.selected, 1);
+        r.key(egui::Key::F2);
+        assert!(matches!(&r.home.modal, Some(Modal::Rename { name, .. }) if name == "A"));
+        r.home.modal = None;
+        r.frame(Vec::new());
+        r.key(egui::Key::Delete);
+        assert_eq!(names(&r), ["B"]);
+        r.key_with(egui::Key::N, egui::Modifiers::CTRL);
+        assert!(matches!(r.home.modal, Some(Modal::NewProject { .. })));
+        r.home.modal = None;
+        r.frame(Vec::new());
+        // Ctrl+F goes to the search box.
+        r.key_with(egui::Key::F, egui::Modifiers::CTRL);
+        assert!(r.ctx.memory(|m| m.focused().is_some()));
     }
 
     #[test]
@@ -1862,5 +2164,222 @@ mod tag_color_tests {
         }
         assert_eq!(to_hex(Color32::from_rgb(1, 171, 255)), "#01abff");
         assert_eq!(parse_hex("#01ABff"), Some(Color32::from_rgb(1, 171, 255)));
+    }
+}
+
+// ------------------------------------------------------------ keys
+
+/// What a key does in the project list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKey {
+    Down(usize),
+    Up(usize),
+    Top,
+    Bottom,
+    /// To the n-th project (`5G`).
+    Go(usize),
+    Open,
+    Search,
+    Escape,
+    New,
+    Import,
+    Pin,
+    Rename,
+    Tags,
+    Copy,
+    Archive,
+    Trash,
+    Restore,
+    DeleteForever,
+    NextFilter,
+    PrevFilter,
+    Help,
+}
+
+/// The pages `gt` and `gT` go through.
+const FILTER_CYCLE: [Filter; 5] = [
+    Filter::All,
+    Filter::Archived,
+    Filter::Trash,
+    Filter::Templates,
+    Filter::References,
+];
+
+/// Rows that Page Down and Ctrl+F move; Ctrl+D moves half.
+const PAGE: usize = 10;
+
+/// A count (`3j`) and a key waiting for its second half (`g`, `d`, `y`).
+#[derive(Default)]
+struct ListKeys {
+    count: Option<usize>,
+    pending: Option<char>,
+}
+
+impl ListKeys {
+    fn parse(&mut self, events: &[egui::Event], vim: bool) -> Vec<ListKey> {
+        use egui::Key as K;
+        let mut out = Vec::new();
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) if vim => {
+                    for ch in t.chars() {
+                        if let Some(d) = ch.to_digit(10)
+                            && (d > 0 || self.count.is_some())
+                        {
+                            let n = self.count.unwrap_or(0).saturating_mul(10);
+                            self.count = Some(n.saturating_add(d as usize).min(1_000_000));
+                            continue;
+                        }
+                        let count = self.count.take();
+                        let n = count.unwrap_or(1);
+                        let k = match (self.pending.take(), ch) {
+                            (Some('g'), 'g') => Some(count.map_or(ListKey::Top, ListKey::Go)),
+                            (Some('g'), 't') => Some(ListKey::NextFilter),
+                            (Some('g'), 'T') => Some(ListKey::PrevFilter),
+                            (Some('d'), 'd') => Some(ListKey::Trash),
+                            (Some('y'), 'y') => Some(ListKey::Copy),
+                            // Anything else cancels a half-typed key.
+                            (Some(_), _) => None,
+                            (None, 'g' | 'd' | 'y') => {
+                                self.pending = Some(ch);
+                                self.count = count;
+                                None
+                            }
+                            (None, 'j') => Some(ListKey::Down(n)),
+                            (None, 'k') => Some(ListKey::Up(n)),
+                            (None, 'G') => Some(count.map_or(ListKey::Bottom, ListKey::Go)),
+                            (None, 'o' | 'l') => Some(ListKey::Open),
+                            (None, '/') => Some(ListKey::Search),
+                            (None, 'n') => Some(ListKey::New),
+                            (None, 'i') => Some(ListKey::Import),
+                            (None, 'p') => Some(ListKey::Pin),
+                            (None, 'r') => Some(ListKey::Rename),
+                            (None, 't') => Some(ListKey::Tags),
+                            (None, 'a') => Some(ListKey::Archive),
+                            (None, 'u') => Some(ListKey::Restore),
+                            (None, 'D') => Some(ListKey::DeleteForever),
+                            (None, '?') => Some(ListKey::Help),
+                            _ => None,
+                        };
+                        out.extend(k);
+                    }
+                }
+                egui::Event::Text(t) => {
+                    if t.contains('?') {
+                        out.push(ListKey::Help);
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let ctrl = modifiers.ctrl && !modifiers.alt;
+                    let k = match key {
+                        K::D if ctrl && vim => Some(ListKey::Down(PAGE / 2)),
+                        K::U if ctrl && vim => Some(ListKey::Up(PAGE / 2)),
+                        K::F if ctrl && vim => Some(ListKey::Down(PAGE)),
+                        K::B if ctrl && vim => Some(ListKey::Up(PAGE)),
+                        K::F if ctrl => Some(ListKey::Search),
+                        K::N if ctrl => Some(ListKey::New),
+                        K::O if ctrl && !vim => Some(ListKey::Import),
+                        _ if ctrl => None,
+                        K::ArrowDown => Some(ListKey::Down(1)),
+                        K::ArrowUp => Some(ListKey::Up(1)),
+                        K::PageDown => Some(ListKey::Down(PAGE)),
+                        K::PageUp => Some(ListKey::Up(PAGE)),
+                        K::Home => Some(ListKey::Top),
+                        K::End => Some(ListKey::Bottom),
+                        K::Enter => Some(ListKey::Open),
+                        K::Delete => Some(ListKey::Trash),
+                        K::F2 => Some(ListKey::Rename),
+                        K::F1 => Some(ListKey::Help),
+                        K::Escape => Some(ListKey::Escape),
+                        _ => None,
+                    };
+                    if k.is_some() {
+                        self.count = None;
+                        self.pending = None;
+                    }
+                    out.extend(k);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+}
+
+/// The keys of the project list, for `?`.
+fn keys_help(ctx: &egui::Context, c: &Colors, vim: bool, toggle: bool, open: &mut bool) {
+    let rows: &[(&str, &str)] = if vim {
+        &[
+            ("j  k  ↓  ↑", "Move down, up (3j: three)"),
+            ("gg  G  5G", "First, last, fifth project"),
+            ("Ctrl+D  Ctrl+U", "Half a page down, up"),
+            ("Enter  o  l", "Open"),
+            ("/", "Search"),
+            ("n", "New project"),
+            ("i", "Import a .zip"),
+            ("p", "Pin or unpin"),
+            ("r  t", "Rename, edit tags"),
+            ("yy", "Make a copy"),
+            ("a", "Archive or unarchive"),
+            ("dd  Delete", "Move to the trash"),
+            ("u  D", "In the trash: restore, delete forever"),
+            ("gt  gT", "Next, previous page (Archived, Trash…)"),
+            ("?", "These keys"),
+        ]
+    } else {
+        &[
+            ("↓  ↑", "Move down, up"),
+            ("Home  End", "First, last project"),
+            ("Page Down  Page Up", "A page down, up"),
+            ("Enter", "Open"),
+            ("Ctrl+F", "Search"),
+            ("Ctrl+N", "New project"),
+            ("Ctrl+O", "Import a .zip"),
+            ("F2", "Rename"),
+            ("Delete", "Move to the trash (in the trash: delete forever)"),
+            ("F1  ?", "These keys"),
+        ]
+    };
+    let resp = egui::Modal::new(egui::Id::unique("home-keys")).show(ctx, |ui| {
+        ui.set_width(440.0);
+        ui.label(RichText::new("Keys").heading().color(c.bright));
+        ui.label(
+            RichText::new(if vim {
+                "Vim key bindings are on (Settings → Editor)."
+            } else {
+                "Vim key bindings are off (Settings → Editor)."
+            })
+            .small()
+            .color(c.dim),
+        );
+        ui.add_space(6.0);
+        egui::Grid::new("home-keys-grid")
+            .num_columns(2)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for (k, what) in rows {
+                    ui.label(RichText::new(*k).monospace().color(c.accent));
+                    ui.label(RichText::new(*what).color(c.fg));
+                    ui.end_row();
+                }
+            });
+        ui.add_space(8.0);
+        if ui.button("Close").clicked() {
+            *open = false;
+        }
+    });
+    let again = ctx.input(|i| {
+        i.events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if t.contains('?')))
+            || i.key_pressed(egui::Key::F1)
+    });
+    if resp.should_close() || (toggle && again) {
+        *open = false;
     }
 }

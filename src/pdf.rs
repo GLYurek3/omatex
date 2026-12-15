@@ -297,7 +297,36 @@ pub struct PdfViewer {
     panning: bool,
     current_page: usize,
     pending_page_restore: Option<(usize, f32)>,
+    /// Vim keys (j, k, gg, G...) rather than only the usual ones.
+    pub vim: bool,
+    /// Nothing (a dialog, Settings) is in front of the PDF.
+    pub keys_allowed: bool,
+    /// A count typed before a Vim key (`12G`).
+    count: Option<usize>,
+    /// `g` was typed: `gg` is next.
+    pending_g: bool,
 }
+
+/// What a key does in the PDF viewer.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PdfKey {
+    /// Scroll by this many points of screen (x, y).
+    Scroll(f32, f32),
+    /// Scroll by this many screen heights.
+    Screens(f32),
+    /// Go to a page (1-based); `usize::MAX` is the last.
+    Page(usize),
+    /// Move this many pages (negative: back).
+    Pages(i64),
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    /// Give the keyboard back to the editor.
+    Leave,
+}
+
+/// One scroll step of the arrow keys and j/k.
+const STEP: f32 = 60.0;
 
 impl PdfViewer {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -365,6 +394,10 @@ impl PdfViewer {
             panning: false,
             current_page: 1,
             pending_page_restore: None,
+            vim: true,
+            keys_allowed: true,
+            count: None,
+            pending_g: false,
         }
     }
 
@@ -445,6 +478,98 @@ impl PdfViewer {
         self.zoom = (self.zoom / 1.15).max(0.25);
     }
 
+    /// Turn this frame's key events into PDF actions.
+    pub fn keys(&mut self, events: &[egui::Event]) -> Vec<PdfKey> {
+        use egui::Key as K;
+        let mut out = Vec::new();
+        for ev in events {
+            match ev {
+                egui::Event::Text(t) if self.vim => {
+                    for ch in t.chars() {
+                        if let Some(d) = ch.to_digit(10)
+                            && (d > 0 || self.count.is_some())
+                        {
+                            let n = self.count.unwrap_or(0).saturating_mul(10);
+                            self.count = Some(n.saturating_add(d as usize).min(1_000_000));
+                            self.pending_g = false;
+                            continue;
+                        }
+                        let count = self.count.take();
+                        let n = count.unwrap_or(1) as f32;
+                        if ch == 'g' && !self.pending_g {
+                            self.pending_g = true;
+                            self.count = count;
+                            continue;
+                        }
+                        let gg = std::mem::take(&mut self.pending_g) && ch == 'g';
+                        out.extend(match ch {
+                            _ if gg => Some(PdfKey::Page(count.unwrap_or(1))),
+                            'G' => Some(PdfKey::Page(count.unwrap_or(usize::MAX))),
+                            'j' => Some(PdfKey::Scroll(0.0, STEP * n)),
+                            'k' => Some(PdfKey::Scroll(0.0, -STEP * n)),
+                            'h' => Some(PdfKey::Scroll(-STEP * n, 0.0)),
+                            'l' => Some(PdfKey::Scroll(STEP * n, 0.0)),
+                            'J' => Some(PdfKey::Pages(n as i64)),
+                            'K' => Some(PdfKey::Pages(-(n as i64))),
+                            '+' => Some(PdfKey::ZoomIn),
+                            '-' => Some(PdfKey::ZoomOut),
+                            '=' => Some(PdfKey::Fit),
+                            _ => None,
+                        });
+                    }
+                }
+                egui::Event::Text(t) => {
+                    for ch in t.chars() {
+                        out.extend(match ch {
+                            '+' => Some(PdfKey::ZoomIn),
+                            '-' => Some(PdfKey::ZoomOut),
+                            '=' => Some(PdfKey::Fit),
+                            _ => None,
+                        });
+                    }
+                }
+                egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } => {
+                    let ctrl = modifiers.ctrl && !modifiers.alt;
+                    let k = match key {
+                        K::D if ctrl && self.vim => Some(PdfKey::Screens(0.5)),
+                        K::U if ctrl && self.vim => Some(PdfKey::Screens(-0.5)),
+                        K::F if ctrl && self.vim => Some(PdfKey::Screens(0.9)),
+                        K::B if ctrl && self.vim => Some(PdfKey::Screens(-0.9)),
+                        K::E if ctrl && self.vim => Some(PdfKey::Scroll(0.0, STEP)),
+                        K::Y if ctrl && self.vim => Some(PdfKey::Scroll(0.0, -STEP)),
+                        _ if ctrl => None,
+                        // Space comes as a key: its text would also come
+                        // with Shift.
+                        K::Space if modifiers.shift => Some(PdfKey::Screens(-0.9)),
+                        K::Space => Some(PdfKey::Screens(0.9)),
+                        K::ArrowDown => Some(PdfKey::Scroll(0.0, STEP)),
+                        K::ArrowUp => Some(PdfKey::Scroll(0.0, -STEP)),
+                        K::ArrowLeft => Some(PdfKey::Scroll(-STEP, 0.0)),
+                        K::ArrowRight => Some(PdfKey::Scroll(STEP, 0.0)),
+                        K::PageDown => Some(PdfKey::Screens(0.9)),
+                        K::PageUp => Some(PdfKey::Screens(-0.9)),
+                        K::Home => Some(PdfKey::Page(1)),
+                        K::End => Some(PdfKey::Page(usize::MAX)),
+                        K::Escape => Some(PdfKey::Leave),
+                        _ => None,
+                    };
+                    if k.is_some() || *key == K::Escape {
+                        self.count = None;
+                        self.pending_g = false;
+                    }
+                    out.extend(k);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
     fn receive(&mut self, ctx: &egui::Context) {
         while let Ok(done) = self.done_rx.try_recv() {
             self.in_flight.remove(&(done.page, done.dpi));
@@ -482,7 +607,15 @@ impl PdfViewer {
         let _ = self.job_signal.send(());
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, page_bg: Color32, accent: Color32) -> PdfAction {
+    /// `standalone`: no editor beside it, so the PDF has the keyboard
+    /// whenever no text field does.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        page_bg: Color32,
+        accent: Color32,
+        standalone: bool,
+    ) -> PdfAction {
         self.receive(ui.ctx());
         let mut action = PdfAction::None;
         if !self.has_pdf() {
@@ -539,6 +672,73 @@ impl PdfViewer {
             scroll_offset = Some((r.min.y + y_pt * scale - avail.y * 0.3).max(0.0));
         }
 
+        // ---- keys. Clicking the PDF gives it the keyboard; clicking the
+        // editor or pressing Esc gives it back.
+        let key_id = egui::Id::unique("pdf-keys");
+        let pane = ui.max_rect();
+        ui.interact(pane, key_id, Sense::focusable_noninteractive());
+        // egui drops the focus of a widget that does not sense clicks when
+        // a click ends, so it is asked for again on the release.
+        let pressed_here = ui.input(|i| {
+            (i.pointer.any_pressed() || i.pointer.any_released())
+                && i.pointer.interact_pos().is_some_and(|p| pane.contains(p))
+        });
+        if pressed_here && self.keys_allowed {
+            ui.memory_mut(|m| m.request_focus(key_id));
+        }
+        let focused = ui.memory(|m| m.has_focus(key_id));
+        let nobody = ui.memory(|m| m.focused().is_none());
+        let has_keys = self.keys_allowed && (focused || (standalone && nobody));
+        if focused {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    key_id,
+                    egui::EventFilter {
+                        tab: false,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
+        }
+        let mut key_scroll: Option<Vec2> = None;
+        if has_keys {
+            let events = ui.input(|i| i.events.clone());
+            let max = (content - avail).max(Vec2::ZERO);
+            let page_top = |p: usize| layout[p.clamp(1, layout.len()) - 1].min.y - gap;
+            for k in self.keys(&events) {
+                let base = key_scroll.unwrap_or(self.scroll_off);
+                let to = match k {
+                    PdfKey::Scroll(dx, dy) => base + egui::vec2(dx, dy),
+                    PdfKey::Screens(f) => base + egui::vec2(0.0, f * avail.y),
+                    PdfKey::Page(p) => egui::vec2(base.x, page_top(p.min(layout.len()))),
+                    PdfKey::Pages(d) => {
+                        let p = (self.current_page as i64 + d).clamp(1, layout.len() as i64);
+                        egui::vec2(base.x, page_top(p as usize))
+                    }
+                    PdfKey::ZoomIn | PdfKey::ZoomOut | PdfKey::Fit => {
+                        match k {
+                            PdfKey::ZoomIn => self.zoom_in(),
+                            PdfKey::ZoomOut => self.zoom_out(),
+                            _ => self.zoom = 1.0,
+                        }
+                        continue;
+                    }
+                    PdfKey::Leave => {
+                        if focused {
+                            ui.memory_mut(|m| m.surrender_focus(key_id));
+                        }
+                        continue;
+                    }
+                };
+                key_scroll = Some(to.clamp(Vec2::ZERO, max));
+            }
+            if key_scroll.is_some() {
+                ui.ctx().request_repaint();
+            }
+        }
+
         // Middle-button drag pans the pages (like a hand tool).
         let (mid_pressed, mid_down, delta) = ui.input(|i| {
             (
@@ -567,7 +767,7 @@ impl PdfViewer {
             .auto_shrink([false, false]);
         if let Some(off) = scroll_offset {
             sa = sa.vertical_scroll_offset(off);
-        } else if let Some(off) = pan_to {
+        } else if let Some(off) = key_scroll.or(pan_to) {
             sa = sa.scroll_offset(off);
         }
         let tint_bg = self.tint.map(|t| t.paper);
@@ -659,6 +859,15 @@ impl PdfViewer {
             // Free textures far from view.
             self.textures.retain(|p, _| keep.contains(p));
         });
+        // Beside the editor, a thin line shows the PDF has the keyboard.
+        if focused && !standalone {
+            ui.painter().rect_stroke(
+                pane.shrink(1.0),
+                0.0,
+                egui::Stroke::new(1.0, accent.gamma_multiply(0.6)),
+                egui::StrokeKind::Inside,
+            );
+        }
         self.scroll_off = out.state.clamped_offset();
         self.last_layout = layout;
         self.last_scale = scale;
@@ -670,6 +879,93 @@ impl PdfViewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text(t: &str) -> Vec<egui::Event> {
+        t.chars()
+            .map(|c| egui::Event::Text(c.to_string()))
+            .collect()
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn vim_keys_in_the_pdf() {
+        let ctx = egui::Context::default();
+        let mut v = PdfViewer::new(&ctx);
+        assert_eq!(v.keys(&text("j")), [PdfKey::Scroll(0.0, STEP)]);
+        assert_eq!(v.keys(&text("3k")), [PdfKey::Scroll(0.0, -3.0 * STEP)]);
+        assert_eq!(
+            v.keys(&text("hl")),
+            [PdfKey::Scroll(-STEP, 0.0), PdfKey::Scroll(STEP, 0.0)]
+        );
+        assert_eq!(v.keys(&text("gg")), [PdfKey::Page(1)]);
+        assert_eq!(v.keys(&text("G")), [PdfKey::Page(usize::MAX)]);
+        // A count across frames: 1, 2, then G.
+        assert!(v.keys(&text("1")).is_empty());
+        assert!(v.keys(&text("2")).is_empty());
+        assert_eq!(v.keys(&text("G")), [PdfKey::Page(12)]);
+        assert_eq!(v.keys(&text("7gg")), [PdfKey::Page(7)]);
+        assert_eq!(v.keys(&text("2J")), [PdfKey::Pages(2)]);
+        assert_eq!(v.keys(&text("K")), [PdfKey::Pages(-1)]);
+        assert_eq!(
+            v.keys(&text("+-=")),
+            [PdfKey::ZoomIn, PdfKey::ZoomOut, PdfKey::Fit]
+        );
+        // 0 alone is not a count.
+        assert!(v.keys(&text("0")).is_empty());
+        assert_eq!(v.keys(&text("j")), [PdfKey::Scroll(0.0, STEP)]);
+        let ctrl = egui::Modifiers::CTRL;
+        assert_eq!(v.keys(&[key(egui::Key::D, ctrl)]), [PdfKey::Screens(0.5)]);
+        assert_eq!(v.keys(&[key(egui::Key::U, ctrl)]), [PdfKey::Screens(-0.5)]);
+        // Space pages down, Shift+Space up, even with its text along.
+        let shift = egui::Modifiers::SHIFT;
+        let space = |m| vec![key(egui::Key::Space, m), egui::Event::Text(" ".into())];
+        assert_eq!(v.keys(&space(Default::default())), [PdfKey::Screens(0.9)]);
+        assert_eq!(v.keys(&space(shift)), [PdfKey::Screens(-0.9)]);
+        // Esc gives the keys back and drops a count.
+        assert!(v.keys(&text("5")).is_empty());
+        assert_eq!(
+            v.keys(&[key(egui::Key::Escape, Default::default())]),
+            [PdfKey::Leave]
+        );
+        assert_eq!(v.keys(&text("G")), [PdfKey::Page(usize::MAX)]);
+    }
+
+    #[test]
+    fn without_vim_the_pdf_uses_the_usual_keys() {
+        let ctx = egui::Context::default();
+        let mut v = PdfViewer::new(&ctx);
+        v.vim = false;
+        assert!(v.keys(&text("jkG3gg")).is_empty());
+        let none = egui::Modifiers::default();
+        assert_eq!(
+            v.keys(&[key(egui::Key::ArrowDown, none)]),
+            [PdfKey::Scroll(0.0, STEP)]
+        );
+        assert_eq!(
+            v.keys(&[key(egui::Key::PageUp, none)]),
+            [PdfKey::Screens(-0.9)]
+        );
+        assert_eq!(v.keys(&[key(egui::Key::Home, none)]), [PdfKey::Page(1)]);
+        assert_eq!(
+            v.keys(&[key(egui::Key::End, none)]),
+            [PdfKey::Page(usize::MAX)]
+        );
+        assert_eq!(v.keys(&text("+-")), [PdfKey::ZoomIn, PdfKey::ZoomOut]);
+        // Ctrl+D is not Vim's half page here.
+        assert!(
+            v.keys(&[key(egui::Key::D, egui::Modifiers::CTRL)])
+                .is_empty()
+        );
+    }
 
     #[test]
     fn ppm_decode() {
