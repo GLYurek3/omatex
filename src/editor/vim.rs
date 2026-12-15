@@ -1213,6 +1213,19 @@ fn parse(keys: &[Key], visual: bool, block: bool) -> Parse {
 
 // ------------------------------------------------------------------- engine
 
+/// The shape of [`Vim::positions`].
+#[derive(Clone, Debug, Default)]
+pub struct PosLayout {
+    plain: bool,
+    visual: bool,
+    marks: Vec<char>,
+    snip_default: bool,
+    completion: bool,
+    dismissed: bool,
+    /// Each snippet's number of places (`None`: it no longer resolved).
+    snippets: Vec<Option<usize>>,
+}
+
 /// The visual selection as an inclusive range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Selection {
@@ -1402,6 +1415,96 @@ impl Vim {
             (a.min(c), a.max(c))
         };
         (top, bot, left, right)
+    }
+
+    /// Every position Vim keeps in the buffer, so that a live session can
+    /// move them along with others' edits. [`Vim::set_positions`] takes them
+    /// back, in this order, once the buffer changed.
+    pub fn positions(&self, buf: &Buffer) -> (Vec<Pos>, PosLayout) {
+        let mut v = vec![self.cursor, self.anchor];
+        let mut l = PosLayout::default();
+        if let Some(p) = self.plain_anchor {
+            v.push(p);
+            l.plain = true;
+        }
+        if let Some((a, b, _)) = self.last_visual {
+            v.extend([a, b]);
+            l.visual = true;
+        }
+        let mut keys: Vec<char> = self.marks.keys().copied().collect();
+        keys.sort_unstable();
+        v.extend(keys.iter().map(|k| self.marks[k]));
+        l.marks = keys;
+        if let Some((a, b)) = self.snip_default {
+            v.extend([a, b]);
+            l.snip_default = true;
+        }
+        if let Some(c) = &self.completion {
+            v.push(c.start);
+            l.completion = true;
+        }
+        if let Some(p) = self.comp_dismissed {
+            v.push(p);
+            l.dismissed = true;
+        }
+        for s in &self.snippets {
+            match s.resolve(buf) {
+                Some((start, end, stops)) => {
+                    v.extend([start, end]);
+                    v.extend(stops.iter().flat_map(|(a, b)| [*a, *b]));
+                    l.snippets.push(Some(stops.len()));
+                }
+                None => l.snippets.push(None),
+            }
+        }
+        (v, l)
+    }
+
+    /// Put back positions from [`Vim::positions`], moved, into the changed
+    /// buffer.
+    pub fn set_positions(&mut self, buf: &Buffer, ps: &[Pos], l: PosLayout) {
+        let mut it = ps.iter().copied();
+        let mut next = || buf.clamp(it.next().unwrap_or_default(), true);
+        let typing = matches!(self.mode, Mode::Insert | Mode::Replace) || !self.opts.vim;
+        self.cursor = buf.clamp(next(), typing);
+        self.anchor = next();
+        if l.plain {
+            self.plain_anchor = Some(next());
+        }
+        if l.visual
+            && let Some((a, b, _)) = &mut self.last_visual
+        {
+            *a = next();
+            *b = next();
+        }
+        for k in l.marks {
+            let p = next();
+            self.marks.insert(k, p);
+        }
+        if l.snip_default {
+            self.snip_default = Some((next(), next()));
+        }
+        if l.completion
+            && let Some(c) = &mut self.completion
+        {
+            c.start = next();
+        }
+        if l.dismissed {
+            self.comp_dismissed = Some(next());
+        }
+        let old = std::mem::take(&mut self.snippets);
+        for (s, n) in old.into_iter().zip(l.snippets) {
+            let Some(n) = n else { continue };
+            let (start, end) = (next(), next());
+            let stops: Vec<(Pos, Pos)> = (0..n).map(|_| (next(), next())).collect();
+            if s.at < stops.len() && start <= end {
+                self.snippets
+                    .push(snippet::Active::anchor(buf, start, end, &stops, s.at));
+            }
+        }
+        // Menus and a block insert would point at the old text.
+        self.spell_menu = None;
+        self.block_insert = None;
     }
 
     /// Reset transient state when switching to another buffer.

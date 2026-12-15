@@ -77,12 +77,19 @@ pub struct HomeState {
     import_rx: Option<std::sync::mpsc::Receiver<ImportMsg>>,
     /// Projects imported so far in the running batch.
     import_ids: Vec<String>,
+    /// A change file for a project the user has: open that project and
+    /// merge it (taken by the app with [`HomeState::take_changes`]).
+    changes: Option<(String, std::path::PathBuf)>,
 }
 
 enum ImportMsg {
     /// The file picker closed without a choice.
     Cancelled,
     Done(Result<crate::import::Imported, String>),
+    /// A change file became a new project (from whom).
+    Shared(Result<(Project, String), String>),
+    /// A change file for a project the user has (its id).
+    Changes(String, std::path::PathBuf),
     /// All zips of this batch are done.
     Finished,
 }
@@ -103,9 +110,21 @@ impl HomeState {
             scroll_to_selected: false,
             import_rx: None,
             import_ids: Vec::new(),
+            changes: None,
         };
         s.reload(store);
         s
+    }
+
+    /// The change file to merge into project `id`, if one is waiting.
+    pub fn take_changes(&mut self, id: &str) -> Option<std::path::PathBuf> {
+        match self.changes.take() {
+            Some((pid, file)) if pid == id => Some(file),
+            other => {
+                self.changes = other;
+                None
+            }
+        }
     }
 
     pub fn reload(&mut self, store: &Store) {
@@ -304,31 +323,13 @@ fn tag_color_menu(ui: &mut egui::Ui, c: &Colors, chosen: &mut TagColors, tag: &s
     changed
 }
 
-/// Ask for a `.zip` (portal file chooser, zenity as a fallback).
+/// Ask for a `.zip` or a change file.
 fn pick_zip() -> Option<std::path::PathBuf> {
-    if util::file_portal_available() || !std::path::Path::new("/usr/bin/zenity").exists() {
-        return rfd::FileDialog::new()
-            .set_title("Import a project from a .zip")
-            .add_filter("Zip archive", &["zip", "ZIP"])
-            .pick_file();
-    }
-    // No portal: use zenity instead.
-    std::process::Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--title=Import a project from a .zip",
-            "--file-filter=Zip archives | *.zip *.ZIP",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .trim_end_matches('\n')
-                .to_string()
-        })
-        .filter(|s| !s.is_empty())
-        .map(std::path::PathBuf::from)
+    util::pick_file(
+        "Import a project",
+        "Zip archives and OmaTeX change files",
+        &["zip", "ZIP", crate::share::EXT, "OMATEX"],
+    )
 }
 
 /// Import zips in the background: `pick` asks for one first, otherwise
@@ -361,6 +362,10 @@ fn start_import(st: &mut HomeState, sh: &Shared, pick: bool, zips: Vec<std::path
             }
         };
         for z in zips {
+            if crate::share::is_change_file(&z) {
+                let _ = tx.send(import_change_file(&store, &z));
+                continue;
+            }
             let r = store.import_zip(&z, engine).map_err(|e| {
                 let name = z
                     .file_name()
@@ -375,6 +380,28 @@ fn start_import(st: &mut HomeState, sh: &Shared, pick: bool, zips: Vec<std::path
     });
     st.import_rx = Some(rx);
     st.import_ids.clear();
+}
+
+/// A change file: changes for a project the user has, or a new project.
+fn import_change_file(store: &Store, file: &std::path::Path) -> ImportMsg {
+    let name = file
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let header = match crate::share::read(file, None) {
+        Ok(h) => h,
+        Err(e) => return ImportMsg::Shared(Err(e)),
+    };
+    if let Some(p) = crate::share::find_project(store, &header) {
+        return ImportMsg::Changes(p.id, file.to_path_buf());
+    }
+    ImportMsg::Shared(
+        store
+            .import_change_file(file)
+            .map(|p| (p, header.sender))
+            .map_err(|e| format!("Could not import {name}: {e}")),
+    )
 }
 
 /// Handle finished imports. Returns a project to open (when exactly one
@@ -408,6 +435,19 @@ fn poll_import(st: &mut HomeState, ui: &egui::Ui, sh: &mut Shared) -> Option<Str
                 reload = true;
             }
             ImportMsg::Done(Err(e)) => sh.toasts.error(e),
+            ImportMsg::Shared(Ok((p, sender))) => {
+                sh.toasts.success(format!(
+                    "Made \"{}\" from {sender}'s change file. Use Share to send your changes back.",
+                    p.meta.name
+                ));
+                st.import_ids.push(p.id);
+                reload = true;
+            }
+            ImportMsg::Shared(Err(e)) => sh.toasts.error(e),
+            ImportMsg::Changes(id, file) => {
+                st.changes = Some((id.clone(), file));
+                st.import_ids.push(id);
+            }
         }
     }
     if reload {
@@ -528,13 +568,16 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             .dropped_files
             .iter()
             .map(|f| f.path().to_path_buf())
-            .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip")))
+            .filter(|p| {
+                p.extension().is_some_and(|x| x.eq_ignore_ascii_case("zip"))
+                    || crate::share::is_change_file(p)
+            })
             .collect()
     });
     let others = ui.input(|i| i.raw.dropped_files.len()) - dropped.len();
     if others > 0 {
         sh.toasts
-            .info("Only .zip files can be imported here. Open a project to add other files to it");
+            .info("Only .zip files and change files can be imported here. Open a project to add other files to it");
     }
     if !dropped.is_empty() {
         if st.import_rx.is_some() {
@@ -542,7 +585,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
                 .info("Wait for the current import to finish, then drop again");
         } else {
             sh.toasts.info(format!(
-                "Importing {} zip file{}…",
+                "Importing {} file{}…",
                 dropped.len(),
                 if dropped.len() == 1 { "" } else { "s" }
             ));
@@ -578,18 +621,36 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             ui.add_space(6.0);
             let busy = st.import_rx.is_some();
             let import_btn = egui::Button::new(
-                RichText::new(if busy { "Importing…" } else { "⬇  Import .zip" }).color(c.fg),
+                RichText::new(if busy { "Importing…" } else { "⬇  Import" }).color(c.fg),
             )
             .min_size(egui::vec2(ui.available_width(), 30.0));
             if ui
                 .add_enabled(!busy, import_btn)
                 .on_hover_text(format!(
-                    "Make a project from a .zip, e.g. one downloaded from Overleaf ({})\nYou can also drop .zip files onto this window",
+                    "Make a project from a .zip, e.g. one downloaded from Overleaf, or from a change file someone sent you ({})\nYou can also drop files onto this window",
                     if sh.settings.vim_mode { "i" } else { "Ctrl+O" }
                 ))
                 .clicked()
             {
                 start_import(st, sh, true, Vec::new());
+            }
+            ui.add_space(6.0);
+            if sh.live.active() {
+                let btn = egui::Button::new(RichText::new("●  Live session").color(c.success))
+                    .min_size(egui::vec2(ui.available_width(), 30.0));
+                if ui.add(btn).clicked() {
+                    sh.live.window = true;
+                }
+            } else {
+                let btn = egui::Button::new(RichText::new("⇅  Join live session").color(c.fg))
+                    .min_size(egui::vec2(ui.available_width(), 30.0));
+                if ui
+                    .add(btn)
+                    .on_hover_text("Join someone's project with the invite code they sent you")
+                    .clicked()
+                {
+                    sh.live.join = Some(Default::default());
+                }
             }
             ui.add_space(14.0);
             let count = |f: &Filter| -> usize {
@@ -720,7 +781,12 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
             let typing = ui.ctx().memory(|m| m.focused().is_some());
             let mut list_keys = Vec::new();
             st.scroll_to_selected = false;
-            if !typing && st.modal.is_none() && !*sh.show_settings && !st.show_keys {
+            if !typing
+                && st.modal.is_none()
+                && !*sh.show_settings
+                && !st.show_keys
+                && sh.live.join.is_none()
+            {
                 let events = ui.input(|i| i.events.clone());
                 for k in st.keys.parse(&events, sh.settings.vim_mode) {
                     match k {
@@ -1328,7 +1394,7 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
         painter.text(
             r.center(),
             egui::Align2::CENTER_CENTER,
-            "Drop .zip files to import them as projects",
+            "Drop .zip or change files to import them",
             egui::FontId::proportional(22.0),
             c.fg,
         );
@@ -1686,6 +1752,7 @@ mod import_ui_tests {
         home: HomeState,
         library: crate::library::Library,
         refs: crate::refs_view::RefsState,
+        live: crate::live::Live,
     }
 
     impl Rig {
@@ -1719,6 +1786,7 @@ mod import_ui_tests {
                 home,
                 library,
                 refs: Default::default(),
+                live: Default::default(),
             }
         }
 
@@ -1792,6 +1860,7 @@ mod import_ui_tests {
                     show_settings: &mut self.show_settings,
                     library: &mut self.library,
                     refs: &mut self.refs,
+                    live: &mut self.live,
                 };
                 open = home_ui(&mut self.home, ui, &mut sh);
             });
@@ -2131,6 +2200,37 @@ mod import_ui_tests {
                 .any(|t| t.contains("Only .zip files"))
         );
     }
+
+    #[test]
+    fn dropped_change_files_make_projects_or_wait_to_be_merged() {
+        if !crate::git::available() {
+            return;
+        }
+        let mut r = Rig::new();
+        // Someone else's project, sent as a change file.
+        let theirs = Store::open(r.dir.join("theirs")).unwrap();
+        let p = theirs.create("Their Paper", "builtin-blank").unwrap();
+        let file = crate::share::export(&p, &r.dir).unwrap();
+        r.frame(vec![file.clone()]);
+        let id = r.settle().expect("a single import opens");
+        assert_eq!(r.store.get(&id).unwrap().meta.name, "Their Paper");
+        assert!(
+            r.toasts(ToastKind::Success)
+                .iter()
+                .any(|t| t.contains("change file")),
+            "{:?}",
+            r.toasts(ToastKind::Success)
+        );
+        assert_eq!(r.home.take_changes(&id), None);
+        // The same file again belongs to that project: it opens, with the
+        // file waiting to be merged.
+        r.frame(vec![file.clone()]);
+        assert_eq!(r.settle(), Some(id.clone()));
+        assert_eq!(r.store.list().len(), 1);
+        assert_eq!(r.home.take_changes("another-project"), None);
+        assert_eq!(r.home.take_changes(&id), Some(file));
+        assert_eq!(r.home.take_changes(&id), None);
+    }
 }
 
 #[cfg(test)]
@@ -2321,7 +2421,7 @@ fn keys_help(ctx: &egui::Context, c: &Colors, vim: bool, toggle: bool, open: &mu
             ("Enter  o  l", "Open"),
             ("/", "Search"),
             ("n", "New project"),
-            ("i", "Import a .zip"),
+            ("i", "Import a .zip or change file"),
             ("p", "Pin or unpin"),
             ("r  t", "Rename, edit tags"),
             ("yy", "Make a copy"),
@@ -2339,7 +2439,7 @@ fn keys_help(ctx: &egui::Context, c: &Colors, vim: bool, toggle: bool, open: &mu
             ("Enter", "Open"),
             ("Ctrl+F", "Search"),
             ("Ctrl+N", "New project"),
-            ("Ctrl+O", "Import a .zip"),
+            ("Ctrl+O", "Import a .zip or change file"),
             ("F2", "Rename"),
             ("Delete", "Move to the trash (in the trash: delete forever)"),
             ("F1  ?", "These keys"),

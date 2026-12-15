@@ -15,17 +15,19 @@ pub enum SettingsPage {
     Compiling,
     References,
     Projects,
+    Collab,
     History,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 7] = [
+    pub const ALL: [SettingsPage; 8] = [
         SettingsPage::Editor,
         SettingsPage::Writing,
         SettingsPage::Macros,
         SettingsPage::Compiling,
         SettingsPage::References,
         SettingsPage::Projects,
+        SettingsPage::Collab,
         SettingsPage::History,
     ];
 
@@ -37,6 +39,7 @@ impl SettingsPage {
             SettingsPage::Compiling => "Compiling & PDF",
             SettingsPage::References => "References",
             SettingsPage::Projects => "Projects",
+            SettingsPage::Collab => "Working with others",
             SettingsPage::History => "History & signing",
         }
     }
@@ -49,6 +52,7 @@ impl SettingsPage {
             SettingsPage::Compiling => "▶",
             SettingsPage::References => "📖",
             SettingsPage::Projects => "🗀",
+            SettingsPage::Collab => "⇅",
             SettingsPage::History => "🕓",
         }
     }
@@ -310,6 +314,104 @@ pub fn note(ui: &mut Ui, sub: bool, text: &str, color: egui::Color32) {
         }
         ui.add(egui::Label::new(RichText::new(text).small().color(color)).wrap());
     });
+}
+
+/// The Working with others page: your name and the relay for live
+/// sessions. Returns whether anything changed.
+pub fn collab_page(ui: &mut Ui, c: &Colors, s: &mut crate::config::Settings) -> bool {
+    use crate::config::RelayChoice;
+    let mut changed = false;
+    section(ui, c, "You", |ui| {
+        let git_name = crate::git::user_name()
+            .or_else(|| std::env::var("USER").ok())
+            .unwrap_or_default();
+        row_w(
+            ui,
+            c,
+            false,
+            "Your name",
+            "What others see in live sessions.",
+            220.0,
+            |ui| {
+                changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut s.your_name)
+                            .hint_text(git_name)
+                            .desired_width(210.0),
+                    )
+                    .changed();
+            },
+        );
+        note(
+            ui,
+            false,
+            "Empty uses your git name. Change files carry your git name, as commits do.",
+            c.faint,
+        );
+    });
+    section(ui, c, "Connection", |ui| {
+        row_w(
+            ui,
+            c,
+            false,
+            "Relay",
+            "When two computers cannot reach each other directly, a relay passes the traffic along. \
+             It stays end-to-end encrypted: the relay cannot read it.",
+            220.0,
+            |ui| {
+                egui::ComboBox::from_id_salt("relay-choice")
+                    .selected_text(s.relay.label())
+                    .width(210.0)
+                    .show_ui(ui, |ui| {
+                        for r in RelayChoice::ALL {
+                            changed |= ui.selectable_value(&mut s.relay, r, r.label()).changed();
+                        }
+                    });
+            },
+        );
+        let text = match s.relay {
+            RelayChoice::Public => {
+                "Free relays run by iroh's makers, meant for small use, with no uptime promise. \
+                 Most connections go straight between the computers and never use them."
+            }
+            RelayChoice::Own => "An iroh relay server you run, for example on a small VPS.",
+            RelayChoice::Off => {
+                "Only computers that can reach each other directly can join: the same network, \
+                 or a VPN such as Tailscale."
+            }
+        };
+        note(ui, false, text, c.dim);
+        if s.relay == RelayChoice::Own {
+            divider(ui, c);
+            row_w(
+                ui,
+                c,
+                true,
+                "Relay address",
+                "Everyone in a session should use the same relay.",
+                260.0,
+                |ui| {
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut s.relay_url)
+                                .hint_text("https://relay.example.org")
+                                .desired_width(250.0),
+                        )
+                        .changed();
+                },
+            );
+            let url = s.relay_url.trim();
+            if url.is_empty() || url.parse::<iroh::RelayUrl>().is_err() {
+                note(
+                    ui,
+                    true,
+                    "Enter the relay's address, starting with https://",
+                    c.warning,
+                );
+            }
+        }
+    });
+    changed
 }
 
 /// The Tab macros page: turn them on or off, and edit the list. Returns

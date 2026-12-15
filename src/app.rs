@@ -72,6 +72,8 @@ pub struct Shared<'a> {
     /// The personal reference library, and the reference manager's state.
     pub library: &'a mut crate::library::Library,
     pub refs: &'a mut crate::refs_view::RefsState,
+    /// The live session, if any.
+    pub live: &'a mut crate::live::Live,
 }
 
 pub struct OmatexApp {
@@ -88,6 +90,10 @@ pub struct OmatexApp {
     pub show_settings: bool,
     pub library: crate::library::Library,
     pub refs: crate::refs_view::RefsState,
+    pub live: crate::live::Live,
+    /// A guest's copy of the host's project being made: the project to
+    /// open, and whether the user had it already.
+    live_arrival: Option<Receiver<Result<(String, bool), String>>>,
     title: String,
     pub startup_error: Option<String>,
     /// GPG secret keys for the signing setting, loaded when Settings opens.
@@ -149,6 +155,8 @@ impl OmatexApp {
             show_settings: false,
             library,
             refs: Default::default(),
+            live: Default::default(),
+            live_arrival: None,
             settings_page: Default::default(),
             vim_quiz: None,
             title: String::new(),
@@ -169,6 +177,83 @@ impl OmatexApp {
             }
         }
         app
+    }
+
+    /// Guest: make (or merge) the project the host sent, then open it.
+    fn poll_live_arrival(&mut self, ctx: &egui::Context) {
+        if let Some(project) = self.live.arrived.take() {
+            // The open project is saved first (it may be the one that is
+            // about to follow the session).
+            if let Some(mut ws) = self.ws.take() {
+                ws.close(&self.settings);
+                self.home.reload(&self.store);
+            }
+            let root = self.store.root().to_path_buf();
+            let host = self.live.host_name.clone();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(Self::make_live_project(&root, &project, &host));
+            });
+            self.live_arrival = Some(rx);
+        }
+        let Some(rx) = &self.live_arrival else { return };
+        match rx.try_recv() {
+            Ok(Ok((id, existed))) => {
+                self.live_arrival = None;
+                // Before opening it: the window takes the session's text
+                // as it opens.
+                self.live.project_id = Some(id.clone());
+                self.open_project(ctx, id);
+                if existed {
+                    self.toasts.info(format!(
+                        "Your copy of \"{}\" now follows {}'s. Your earlier version is in History.",
+                        self.live.project_name, self.live.host_name
+                    ));
+                }
+            }
+            Ok(Err(e)) => {
+                self.live_arrival = None;
+                self.toasts
+                    .error(format!("Could not open the shared project: {e}"));
+                if let Some(msg) = self.live.end() {
+                    self.toasts.info(msg);
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            Err(_) => self.live_arrival = None,
+        }
+    }
+
+    /// The project from a host, as a change file. If the user has it, their
+    /// work is saved as a version (the session's text then replaces it);
+    /// otherwise it becomes a new project. Returns the project and whether
+    /// it existed.
+    fn make_live_project(
+        root: &std::path::Path,
+        project: &[u8],
+        host: &str,
+    ) -> Result<(String, bool), String> {
+        let store = Store::open(root.to_path_buf())?;
+        let dir = root.join("live");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let file = crate::util::unique_path(&dir, "session", crate::share::EXT);
+        std::fs::write(&file, project).map_err(|e| e.to_string())?;
+        let r = (|| {
+            let header = crate::share::read(&file, None)?;
+            if let Some(p) = crate::share::find_project(&store, &header) {
+                crate::git::commit_all(
+                    &p.files_dir(),
+                    &format!("Snapshot before joining {host}'s live session"),
+                )?;
+                return Ok((p.id, true));
+            }
+            Ok((store.import_change_file(&file)?.id, false))
+        })();
+        let _ = std::fs::remove_dir_all(&dir);
+        r
     }
 
     pub fn open_project(&mut self, ctx: &egui::Context, id: String) {
@@ -267,7 +352,11 @@ impl OmatexApp {
                                             };
                                             crate::util::open_external(&dir);
                                         }
-                                        if p.is_file() && ui.small_button("Open").clicked() {
+                                        // A change file is sent on, not opened.
+                                        if p.is_file()
+                                            && !crate::share::is_change_file(p)
+                                            && ui.small_button("Open").clicked()
+                                        {
                                             crate::util::open_external(p);
                                         }
                                     }
@@ -952,6 +1041,9 @@ impl OmatexApp {
                     );
                 });
             }
+            SettingsPage::Collab => {
+                changed |= crate::settings_view::collab_page(ui, c, s);
+            }
             SettingsPage::History => {
                 section(ui, c, "Automatic commits", |ui| {
                     changed |= toggle_row(
@@ -1039,6 +1131,8 @@ impl eframe::App for OmatexApp {
 
         let mut action = WsAction::None;
         {
+            self.live.poll(&mut self.toasts);
+            self.poll_live_arrival(&ctx);
             let mut shared = Shared {
                 colors: &self.colors,
                 look: &self.look,
@@ -1050,9 +1144,13 @@ impl eframe::App for OmatexApp {
                 show_settings: &mut self.show_settings,
                 library: &mut self.library,
                 refs: &mut self.refs,
+                live: &mut self.live,
             };
             match &mut self.ws {
-                Some(ws) => action = ws.ui(ui, &mut shared),
+                Some(ws) => {
+                    action = ws.ui(ui, &mut shared);
+                    ws.live_after(&mut shared);
+                }
                 None => {
                     if let Some(id) = crate::home::home_ui(&mut self.home, ui, &mut shared) {
                         action = WsAction::Open(id);
@@ -1067,18 +1165,42 @@ impl eframe::App for OmatexApp {
             WsAction::None => {}
             WsAction::Home => {
                 if let Some(mut ws) = self.ws.take() {
+                    // A live session is about its project.
+                    if self.live.is_for(&ws.project.id)
+                        && let Some(msg) = self.live.end()
+                    {
+                        self.toasts.info(msg);
+                    }
                     ws.close(&self.settings);
                 }
                 self.home.reload(&self.store);
             }
-            WsAction::Open(id) => self.open_project(&ctx, id),
+            WsAction::Open(id) => {
+                if self.live.active()
+                    && self.live.project_id.as_ref().is_some_and(|p| *p != id)
+                    && let Some(msg) = self.live.end()
+                {
+                    self.toasts.info(msg);
+                }
+                // A change file imported on the home screen for a project
+                // the user has: merge it there.
+                let changes = self.home.take_changes(&id);
+                self.open_project(&ctx, id);
+                if let (Some(ws), Some(file)) = (&mut self.ws, changes) {
+                    ws.pending_changes = Some(file);
+                }
+            }
         }
         self.settings_ui(&ctx);
+        self.live
+            .ui(&ctx, &self.colors, &self.settings, &mut self.toasts);
         self.toasts_ui(&ctx);
         let _ = Color32::TRANSPARENT;
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.live.end();
+        let _ = std::fs::remove_dir_all(self.store.root().join("live"));
         if let Some(ws) = &mut self.ws {
             ws.close(&self.settings);
         }

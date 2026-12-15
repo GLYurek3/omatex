@@ -258,6 +258,34 @@ mod tests {
 /// Whether a desktop portal file chooser answers on the session bus. When
 /// it does, a closed dialog means the user cancelled, so no fallback
 /// chooser should appear. Checked once per run.
+/// Ask for one file with one of `exts` (the portal's chooser, zenity when
+/// there is no portal). Blocks until the user chooses: call it from a
+/// background thread.
+pub fn pick_file(title: &str, filter: &str, exts: &[&str]) -> Option<PathBuf> {
+    let zenity = Path::new("/usr/bin/zenity").exists();
+    if file_portal_available() || !zenity {
+        return rfd::FileDialog::new()
+            .set_title(title)
+            .add_filter(filter, exts)
+            .pick_file();
+    }
+    let pattern: Vec<String> = exts.iter().map(|e| format!("*.{e}")).collect();
+    std::process::Command::new("zenity")
+        .arg("--file-selection")
+        .arg(format!("--title={title}"))
+        .arg(format!("--file-filter={filter} | {}", pattern.join(" ")))
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .trim_end_matches('\n')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn file_portal_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| {

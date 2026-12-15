@@ -1,6 +1,7 @@
 //! OmaTeX — an offline, Overleaf-style LaTeX editor for Omarchy.
 
 mod app;
+mod collab;
 mod compile;
 mod config;
 mod editor;
@@ -11,8 +12,13 @@ mod pdf;
 mod project;
 mod refs_view;
 mod settings_view;
+mod share;
+mod share_view;
 mod bib;
 mod library;
+mod live;
+mod livedoc;
+mod merge3;
 mod spell;
 mod templates;
 mod theme;

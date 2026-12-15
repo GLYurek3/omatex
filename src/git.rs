@@ -79,7 +79,7 @@ pub fn signing() -> Signing {
 
 /// The `-c` options (they must come before the subcommand) and environment
 /// that make git sign with GPG.
-fn sign_args(c: &mut Command, s: &Signing) {
+pub(crate) fn sign_args(c: &mut Command, s: &Signing) {
     if let Some(home) = &s.gnupg_home {
         c.env("GNUPGHOME", home);
     }
@@ -93,7 +93,7 @@ fn sign_args(c: &mut Command, s: &Signing) {
 }
 
 /// A clearer message when GPG could not sign.
-fn explain(e: String) -> String {
+pub(crate) fn explain(e: String) -> String {
     let l = e.to_lowercase();
     if l.contains("gpg failed to sign")
         || l.contains("failed to sign")
@@ -112,7 +112,7 @@ fn explain(e: String) -> String {
     }
 }
 
-fn git(dir: &Path) -> Command {
+pub(crate) fn git(dir: &Path) -> Command {
     let mut c = Command::new("git");
     c.arg("-C")
         .arg(dir)
@@ -131,7 +131,7 @@ fn git(dir: &Path) -> Command {
     c
 }
 
-fn run(mut c: Command) -> Result<Output, String> {
+pub(crate) fn run(mut c: Command) -> Result<Output, String> {
     let out = c.output().map_err(|e| format!("could not run git: {e}"))?;
     if out.status.success() {
         Ok(out)
@@ -142,7 +142,7 @@ fn run(mut c: Command) -> Result<Output, String> {
 
 /// Fill in an identity when the user has not configured one, so commits work
 /// out of the box without touching any git config.
-fn with_identity(dir: &Path, mut c: Command) -> Command {
+pub(crate) fn with_identity(dir: &Path, mut c: Command) -> Command {
     let configured = |key: &str| {
         git(dir)
             .args(["config", "--get", key])
@@ -279,6 +279,84 @@ fn staged_summary(dir: &Path) -> String {
     }
 }
 
+/// The full hash `rev` names.
+pub fn rev_parse(dir: &Path, rev: &str) -> Result<String, String> {
+    let mut c = git(dir);
+    c.args(["rev-parse", "--verify", "-q", "--end-of-options"])
+        .arg(format!("{rev}^{{commit}}"));
+    run(c)
+        .map(|o| text(o).trim().to_string())
+        .map_err(|_| format!("{rev} is not a version in this project"))
+}
+
+/// Whether commit `a` is part of `b`'s history (or is `b`).
+pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
+    let mut c = git(dir);
+    c.args(["merge-base", "--is-ancestor", a, b]);
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    c.status().is_ok_and(|s| s.success())
+}
+
+/// Whether `a` and `b` share any history.
+pub fn have_common_history(dir: &Path, a: &str, b: &str) -> bool {
+    let mut c = git(dir);
+    c.args(["merge-base", a, b]);
+    c.stdout(Stdio::null()).stderr(Stdio::null());
+    c.status().is_ok_and(|s| s.success())
+}
+
+/// The first commits of `rev`'s history (usually one). They identify a
+/// project: copies and collaborators' versions share them.
+pub fn roots(dir: &Path, rev: &str) -> Vec<String> {
+    let mut c = git(dir);
+    c.args(["rev-list", "--max-parents=0", rev, "--"]);
+    let mut v: Vec<String> = run(c)
+        .map(|o| text(o).lines().map(str::to_string).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// The checked-out branch, if any.
+pub fn current_branch(dir: &Path) -> Option<String> {
+    let mut c = git(dir);
+    c.args(["symbolic-ref", "-q", "--short", "HEAD"]);
+    run(c)
+        .ok()
+        .map(|o| text(o).trim().to_string())
+        .filter(|b| !b.is_empty())
+}
+
+/// The name commits are made under (git's `user.name`, else the login).
+pub fn author_name(dir: &Path) -> String {
+    let mut c = with_identity(dir, git(dir));
+    c.args(["var", "GIT_AUTHOR_IDENT"]);
+    run(c)
+        .ok()
+        .and_then(|o| {
+            let t = text(o);
+            t.split(" <").next().map(|n| n.trim().to_string())
+        })
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "someone".into()))
+}
+
+/// git's global `user.name`, if set.
+pub fn user_name() -> Option<String> {
+    let mut c = Command::new("git");
+    c.args(["config", "--global", "--get", "user.name"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    let o = c.output().ok().filter(|o| o.status.success())?;
+    let n = String::from_utf8_lossy(&o.stdout).trim().to_string();
+    (!n.is_empty()).then_some(n)
+}
+
+/// Whether `name` is a valid branch name.
+pub fn valid_branch_name(dir: &Path, name: &str) -> bool {
+    check_name(dir, name, false).is_ok_and(|n| n == name)
+}
+
 fn head_short(dir: &Path) -> Result<String, String> {
     let mut c = git(dir);
     c.args(["rev-parse", "--short", "HEAD"]);
@@ -286,6 +364,15 @@ fn head_short(dir: &Path) -> Result<String, String> {
 }
 
 pub fn log(dir: &Path, limit: usize) -> Result<Vec<Commit>, String> {
+    log_with(dir, limit, &[])
+}
+
+/// The commits in `range` (for example `a..b`), newest first.
+pub fn log_range(dir: &Path, range: &str, limit: usize) -> Result<Vec<Commit>, String> {
+    log_with(dir, limit, &[range, "--"])
+}
+
+fn log_with(dir: &Path, limit: usize, extra: &[&str]) -> Result<Vec<Commit>, String> {
     let mut c = git(dir);
     c.args([
         "log",
@@ -294,6 +381,7 @@ pub fn log(dir: &Path, limit: usize) -> Result<Vec<Commit>, String> {
         "--decorate-refs=refs/tags/",
         "--format=%H%x1f%h%x1f%at%x1f%an%x1f%s%x1f%D%x1e",
     ]);
+    c.args(extra);
     let out = match run(c) {
         Ok(o) => o,
         // A repository without commits has no log.
@@ -456,7 +544,7 @@ mod summary_tests {
 
 // ------------------------------------------------------------ branches & tags
 
-fn text(o: Output) -> String {
+pub(crate) fn text(o: Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
 

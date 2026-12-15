@@ -3,7 +3,8 @@
 An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), written in Rust.
 
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
-- **Import from zip**: bring in a project from Overleaf or anywhere else with **Import .zip**, or drop `.zip` files onto the home screen.
+- **Import from zip**: bring in a project from Overleaf or anywhere else with **Import**, or drop `.zip` files onto the home screen.
+- **Working with others, no server needed**: send your changes as one file by any route you like (email, chat, a USB stick). The others merge it, settling any clashes line by line. Or start a **live session**: others join with an invite code you approve, over an encrypted peer-to-peer connection.
 - **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template.
 - **Project view**: file tree, a Vim editor and a live PDF preview with SyncTeX in both directions. Layouts as in Overleaf: split view, editor only, PDF only, or the PDF in a separate window.
 - **Spell checking** in English: misspelled words get a red underline; right-click one (or `z=`) for suggestions. Commands, math, labels, citations and file names are not checked.
@@ -42,9 +43,9 @@ omatex --list          print all projects
 |---|---|
 | Where you left off | Opening a project returns to the file you had open, with the cursor where it was, and every other file you had opened keeps its own position. This stops once the project was last open 90 days ago or more (about 3 months); change the limit, or turn it off, in Settings → **Projects**. |
 | Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or the **Recompile** button. The ▾ menu has a clean rebuild, stop, and the main-document setting. |
-| Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project, through `latexmk` (bibtex/biber are handled for you). |
+| Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project (pick it in the ▾ menu next to **Recompile**), through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
-| Layout | The **Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; double-click the PDF to jump to the code in split view. In **Editor only** and **PDF only** a **⇄ PDF only** / **⇄ Editor only** button in the top bar swaps between the two in one click. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
+| Layout | The **◫** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; double-click the PDF to jump to the code in split view. In **Editor only** and **PDF only** a **⇄ PDF only** / **⇄ Editor only** button in the top bar swaps between the two in one click. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
 | References | **📖 References**, `Ctrl+Shift+R` or `:Refs` opens the citation manager: cite from your library at the cursor, with the reference copied into the project's `.bib`. See [References and citations](#references-and-citations). |
 | Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
 | Breaking lines while typing | Turn on **Break lines while typing** in Settings → **Editor** and set the **Line width** (80 characters by default; a faint guide marks it). When typing in insert mode goes past it, the line breaks at the last space that fits, and the word you are typing comes down with the cursor, along with anything after it on the line. The new line keeps the indentation, and a `%` comment goes on as a comment (`\%` is not a comment). A word longer than the line goes on a line of its own. `u` undoes the breaks together with the typing. `:set tw=N` changes the width until you leave the project, and `:set tw=0` turns it off. |
@@ -57,7 +58,7 @@ omatex --list          print all projects
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
 | History | **History** lists every version by day, with its branches and tags. Select one to see its diff and whether it is signed, then **Restore** it, **Download** it as a zip, **Tag** it or **Branch from here**. A restore never loses anything: the current state is committed first. |
 | Branches and tags | The **🔀 branch** button in History opens **Branches & tags**; see [Branches, tags and signing](#branches-tags-and-signing). |
-| Download | Project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
+| Download | In the **⇅ Share** menu: the project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
 
 Everything is saved automatically (700 ms after the last edit) and committed when you leave a project or close the window.
 
@@ -141,6 +142,37 @@ The button with the current branch's name at the top of History opens **Branches
   - **Rename** and **Delete**. If a branch has versions that no other branch has, you are asked again before they are lost.
 - **Tags** name a version, such as `submitted` or `v1.0`, with an optional message. Make one with **New tag** or **Tag this version** in History. **Show** selects the tagged version in History.
 - **Signing**: turn on **Sign commits and tags with GPG** in Settings → **History & signing**, then pick a key, or leave the key on git's `user.signingkey`. Every commit is then signed, including automatic ones, as are tags. History shows each version's signature. GPG may ask for your passphrase (through pinentry) when its cache runs out. If signing fails, the commit is not made and you see why.
+
+## Working with others
+
+OmaTeX needs no server to share a project: changes travel as a **change file** (`.omatex`) that you send any way you like.
+
+1. **Start**: open the project, then **⇅ Share → Send changes as a file…**. The file is saved in Downloads as `Project (from Your Name).omatex`. Send it to your collaborators. They open it with **Import** on the home screen (or drop it there), which makes the project for them with its full history.
+2. **Send your changes**: the same **Send changes as a file…**. Your current work is saved as a version first. The file always holds the whole history, so it can be merged whatever the other person already has.
+3. **Get changes**: **⇅ Share → Get changes from a file…**, or drop the file onto the project window, or **Import** it on the home screen, which opens the matching project. Your work is saved as a version first. Then a merge screen shows who sent it, their versions and the files they changed:
+   - if only they changed things since you last shared, their versions are taken as they are (**Take their changes**);
+   - if you both changed different places, everything merges on its own;
+   - if you both changed the same lines (or lines next to each other), each place is shown side by side. Pick **Keep mine**, **Keep theirs** or **Keep both** (mine first), or **All mine** / **All theirs** for a whole file. Files that are not text, or that one of you deleted, are kept whole: you pick whose.
+
+   **Merge** is ready once every place has a choice. Nothing changes until you press it, and **Cancel** leaves the project as it was. The merge is recorded as a version (`Merge changes from …`), and History shows both sides.
+
+Change files are checked before anything is merged: git verifies every object, and links or submodules are refused, so a file cannot point outside the project. A change file for a different project is refused with a message.
+
+### Live sessions
+
+A live session connects OmaTeX windows over the internet, still without a server of your own.
+
+1. **Host**: open the project, then **⇅ Share → Start live session…**. A window shows an **invite code**; **Copy code** and send it to the people you want (up to about five).
+2. **Join**: **⇅ Join live session** on the home screen (or **⇅ Share → Join a live session…**), then paste the code. The host sees who is asking, with the first letters of their key, and presses **Allow** or **Deny**. A wrong or old code is refused without bothering the host.
+3. **In the session**: the person who joins gets the project with its full history. If they already have it, their own work is first saved as a version (`Snapshot before joining … live session`, in History), then their copy takes the session's text. The **●** button in the top bar shows the session window: who is in it, **Remove** (host) and **End session** / **Leave session**.
+
+Everyone edits the same files at once. What you type reaches the others as you type it, and changes never clash: two people typing in the same line both keep their words. Each person's cursor and selection are shown in their colour, with their name above it. Files added, changed or deleted in the project folder (by OmaTeX or another program) are shared too, within about a second.
+
+**Undo** takes back only your own typing, never someone else's. When the session ends, undo history from the session is cleared, so it cannot bring back text over others' changes.
+
+The session ends when the host ends it, closes the project or quits; everyone keeps their copy with all the edits. Versions are still yours: commit when you like, and **⇅ Share → Send changes as a file…** works as before.
+
+Connections are end-to-end encrypted ([iroh](https://www.iroh.computer/), QUIC) and go straight between computers when they can. When they cannot, a **relay** passes the encrypted traffic along. Settings → **Working with others** chooses it: iroh's free public relays (the default), a relay you run, or none (then only computers on the same network or VPN can join). The same page sets **Your name**, which others see; empty uses your git name.
 
 ## References and citations
 
@@ -301,7 +333,7 @@ Right-click a tag, in the sidebar or on a project, to pick its color. The eight 
 
 ## Importing a zip
 
-**Import .zip** (or `i`, or dropping `.zip` files on the home screen) makes a new project from each archive, named after the zip file, with a fresh history.
+**Import** (or `i`, or dropping `.zip` files on the home screen) makes a new project from each archive, named after the zip file, with a fresh history.
 
 - If everything sits in one folder inside the zip, that folder is dropped.
 - The main file is the `.tex` with `\documentclass`, preferring `main.tex`, then the shallowest.

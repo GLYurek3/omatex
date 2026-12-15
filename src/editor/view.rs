@@ -61,6 +61,18 @@ pub struct EditorView {
     mouse_blocked: bool,
     /// Row height as of the last frame.
     row_h: f32,
+    /// Others' cursors (live session), drawn with the text.
+    pub remote: Vec<RemoteCaret>,
+}
+
+/// Someone else's cursor in a live session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteCaret {
+    pub pos: Pos,
+    /// Their selection (end exclusive).
+    pub sel: Option<(Pos, Pos)>,
+    pub color: Color32,
+    pub name: String,
 }
 
 pub struct EditorOutput {
@@ -91,6 +103,7 @@ impl EditorView {
             mouse_held_off: false,
             mouse_blocked: false,
             row_h: 0.0,
+            remote: Vec::new(),
         }
     }
 
@@ -744,6 +757,8 @@ impl EditorView {
         let cursor_line = vim.cursor.line;
         // Where the cursor was drawn (left edge, row top), for the menu.
         let mut cursor_xy: Option<(f32, f32)> = None;
+        // Others' name tags, drawn over the text at the end.
+        let mut remote_tags: Vec<(egui::Pos2, Color32, String)> = Vec::new();
         // Misspelled words per visible line, and where the spelling menu's
         // word starts on screen.
         let mut spell_lines: std::collections::HashMap<usize, Vec<(usize, usize, String)>> =
@@ -905,6 +920,31 @@ impl EditorView {
                 }
             }
 
+            // Others' selections (live session).
+            for rc in &self.remote {
+                let Some((ss, se)) = rc.sel else { continue };
+                if line < ss.line || line > se.line {
+                    continue;
+                }
+                let a = if line == ss.line { ss.col.max(s) } else { s };
+                let b = if line == se.line {
+                    se.col.min(e)
+                } else {
+                    e + usize::from(is_last_seg)
+                };
+                if a >= b {
+                    continue;
+                }
+                let x0 = text_x0 + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
+                let x_end = text_x0 + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
+                let x1 = if b > e { x_end + char_w } else { x_end };
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + row_h)),
+                    0.0,
+                    rc.color.gamma_multiply(0.25),
+                );
+            }
+
             painter.galley(egui::pos2(text_x0, gy), galley.clone(), c.fg);
 
             // Misspelled words: a wavy underline. The word being typed is
@@ -1024,8 +1064,42 @@ impl EditorView {
                     }
                 }
             }
+            // Others' cursors (live session).
+            for rc in &self.remote {
+                let p = rc.pos;
+                let here =
+                    p.line == line && p.col >= s && (p.col < e || (is_last_seg && p.col >= e));
+                if !here {
+                    continue;
+                }
+                let x = text_x0 + Self::x_of(&galley, (p.col - s).min(e - s));
+                painter.rect_filled(
+                    Rect::from_min_size(egui::pos2(x - 1.0, y), egui::vec2(2.0, row_h)),
+                    0.0,
+                    rc.color,
+                );
+                remote_tags.push((egui::pos2(x - 1.0, y), rc.color, rc.name.clone()));
+            }
             let _ = row_rect;
             row += 1;
+        }
+
+        // Others' names, over their cursors (under them on the top row).
+        let tag_font = FontId::proportional((font_size * 0.7).max(9.0));
+        for (at, color, name) in remote_tags {
+            if name.is_empty() {
+                continue;
+            }
+            let g = painter.layout_no_wrap(name, tag_font.clone(), c.bg);
+            let size = g.size() + egui::vec2(6.0, 2.0);
+            let top = if at.y - size.y >= rect.top() {
+                at.y - size.y
+            } else {
+                at.y + row_h
+            };
+            let r = Rect::from_min_size(egui::pos2(at.x, top), size);
+            painter.rect_filled(r, 2.0, color);
+            painter.galley(r.min + egui::vec2(3.0, 1.0), g, c.bg);
         }
 
         // Scrollbar

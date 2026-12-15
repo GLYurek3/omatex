@@ -19,6 +19,24 @@ impl Pos {
     }
 }
 
+/// What a live session does with the buffer's undo: steps are the
+/// session's, and undo takes back only this user's own edits.
+pub trait LiveHook {
+    /// A new undo step starts; `text` is the buffer now.
+    fn checkpoint(&mut self, text: &str);
+    /// Undo (or redo) this user's last step, given the buffer now.
+    fn undo(&mut self, text: &str, redo: bool) -> LiveUndo;
+}
+
+pub enum LiveUndo {
+    /// The session is over: the buffer's own undo applies.
+    NotLive,
+    /// Nothing of this user's to undo.
+    Nothing,
+    /// The text after undoing.
+    Text(String),
+}
+
 #[derive(Clone)]
 struct Snapshot {
     lines: Vec<Line>,
@@ -36,6 +54,8 @@ pub struct Buffer {
     changed_since_checkpoint: bool,
     /// Whether the content differs from what is on disk.
     dirty: bool,
+    /// Set during a live session.
+    pub live: Option<Box<dyn LiveHook>>,
 }
 
 const UNDO_LIMIT: usize = 1000;
@@ -66,6 +86,7 @@ impl Buffer {
             redo: Vec::new(),
             changed_since_checkpoint: false,
             dirty: false,
+            live: None,
         }
     }
 
@@ -180,6 +201,10 @@ impl Buffer {
     /// Record the current state so the next modifications can be undone as
     /// one step. Calling it repeatedly without modifications is harmless.
     pub fn checkpoint(&mut self, cursor: Pos) {
+        if let Some(mut h) = self.live.take() {
+            h.checkpoint(&self.to_string());
+            self.live = Some(h);
+        }
         if !self.changed_since_checkpoint && !self.undo.is_empty() {
             // The previous checkpoint saw no change: just refresh its cursor.
             if let Some(top) = self.undo.last_mut()
@@ -217,6 +242,9 @@ impl Buffer {
     /// Undo; the cursor may come back at the end of a line (`allow_eol`),
     /// as an editor that is always typing wants.
     pub fn undo_to(&mut self, cursor: Pos, allow_eol: bool) -> Option<Pos> {
+        if let Some(r) = self.live_undo(false, allow_eol) {
+            return r;
+        }
         // Drop a trailing checkpoint that recorded no change.
         while let Some(top) = self.undo.last() {
             let same = top.lines.len() == self.lines.len()
@@ -242,6 +270,9 @@ impl Buffer {
     }
 
     pub fn redo_to(&mut self, cursor: Pos, allow_eol: bool) -> Option<Pos> {
+        if let Some(r) = self.live_undo(true, allow_eol) {
+            return r;
+        }
         let snap = self.redo.pop()?;
         self.undo.push(Snapshot {
             lines: std::mem::replace(&mut self.lines, snap.lines),
@@ -250,6 +281,109 @@ impl Buffer {
         self.changed_since_checkpoint = false;
         self.bump();
         Some(self.clamp(snap.cursor, allow_eol))
+    }
+
+    /// Undo through the live session: `None` when there is none.
+    fn live_undo(&mut self, redo: bool, allow_eol: bool) -> Option<Option<Pos>> {
+        let mut h = self.live.take()?;
+        let old = self.to_string();
+        let r = h.undo(&old, redo);
+        self.live = Some(h);
+        match r {
+            LiveUndo::NotLive => None,
+            LiveUndo::Nothing => Some(None),
+            LiveUndo::Text(new) => {
+                // The cursor goes where the text changed.
+                let at = old
+                    .chars()
+                    .zip(new.chars())
+                    .take_while(|(a, b)| a == b)
+                    .count();
+                self.set_text(&new);
+                self.changed_since_checkpoint = false;
+                Some(Some(self.clamp(self.pos_of_char(at), allow_eol)))
+            }
+        }
+    }
+
+    /// Replace the content with `text`, changing only the lines that differ
+    /// (unchanged lines keep sharing memory with undo snapshots), without
+    /// recording an undo step. For text from a live session.
+    pub fn set_text(&mut self, text: &str) {
+        let new: Vec<&str> = text.split('\n').collect();
+        let same = |a: &Line, b: &&str| a.iter().copied().eq(b.chars());
+        let pre = self
+            .lines
+            .iter()
+            .zip(&new)
+            .take_while(|(a, b)| same(a, b))
+            .count();
+        if pre == new.len() && pre == self.lines.len() {
+            return;
+        }
+        let max_suf = self.lines.len().min(new.len()) - pre;
+        let suf = self
+            .lines
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(max_suf)
+            .take_while(|(a, b)| same(a, b))
+            .count();
+        let mid: Vec<Line> = new[pre..new.len() - suf]
+            .iter()
+            .map(|l| Rc::new(l.chars().collect()))
+            .collect();
+        let end = self.lines.len() - suf;
+        self.lines.splice(pre..end, mid);
+        self.bump();
+    }
+
+    /// Forget undo and redo (a live session ended: its snapshots would
+    /// bring back old text over others' edits).
+    pub fn clear_history(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+        self.changed_since_checkpoint = false;
+    }
+
+    /// The position of the `n`th character (a line break counts as one).
+    pub fn pos_of_char(&self, mut n: usize) -> Pos {
+        for (i, l) in self.lines.iter().enumerate() {
+            if n <= l.len() {
+                return Pos::new(i, n);
+            }
+            n -= l.len() + 1;
+        }
+        let last = self.last_line();
+        Pos::new(last, self.line_len(last))
+    }
+
+    /// A position as an offset in UTF-16 units (as live sessions count).
+    pub fn units_of(&self, p: Pos) -> u32 {
+        let p = self.clamp(p, true);
+        let w = |l: &[char]| l.iter().map(|c| c.len_utf16() as u32).sum::<u32>();
+        let before: u32 = self.lines[..p.line].iter().map(|l| w(l) + 1).sum();
+        before + w(&self.lines[p.line][..p.col])
+    }
+
+    /// The position at an offset in UTF-16 units (inside a surrogate pair:
+    /// that character).
+    pub fn pos_of_units(&self, mut n: u32) -> Pos {
+        for (i, l) in self.lines.iter().enumerate() {
+            for (col, c) in l.iter().enumerate() {
+                let w = c.len_utf16() as u32;
+                if n < w {
+                    return Pos::new(i, col);
+                }
+                n -= w;
+            }
+            if n == 0 || i == self.last_line() {
+                return Pos::new(i, l.len());
+            }
+            n -= 1;
+        }
+        Pos::default()
     }
 
     fn bump(&mut self) {
@@ -460,6 +594,43 @@ pub fn wrap_starts(line: &[char], cols: usize) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_text_changes_only_what_differs() {
+        let mut b = Buffer::from_str("a\nb\nc\nd");
+        let keep = b.lines[3].clone();
+        b.set_text("a\nB\nB2\nd");
+        assert_eq!(b.to_string(), "a\nB\nB2\nd");
+        assert!(Rc::ptr_eq(&b.lines[3], &keep));
+        let v = b.version();
+        b.set_text("a\nB\nB2\nd");
+        assert_eq!(b.version(), v);
+        b.set_text("");
+        assert_eq!(b.to_string(), "");
+        b.set_text("x\n");
+        assert_eq!(b.line_count(), 2);
+        b.set_text("x\ny\nx\n");
+        assert_eq!(b.to_string(), "x\ny\nx\n");
+    }
+
+    #[test]
+    fn units_and_positions_round_trip() {
+        let b = Buffer::from_str("a😀b\n\néx");
+        for (p, u) in [
+            (Pos::new(0, 0), 0),
+            (Pos::new(0, 1), 1),
+            (Pos::new(0, 2), 3),
+            (Pos::new(0, 3), 4),
+            (Pos::new(1, 0), 5),
+            (Pos::new(2, 0), 6),
+            (Pos::new(2, 2), 8),
+        ] {
+            assert_eq!(b.units_of(p), u, "{p:?}");
+            assert_eq!(b.pos_of_units(u), p, "{u}");
+        }
+        assert_eq!(b.pos_of_units(99), Pos::new(2, 2));
+        assert_eq!(b.pos_of_char(6), Pos::new(2, 1));
+    }
 
     #[test]
     fn insert_and_delete_roundtrip() {

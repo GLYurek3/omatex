@@ -196,6 +196,12 @@ pub struct Settings {
     pub vim_mode: bool,
     /// Tab after a macro's trigger expands it.
     pub tab_macros: bool,
+    /// The name others see in live sessions; empty uses git's name.
+    pub your_name: String,
+    /// Which relay live sessions use.
+    pub relay: RelayChoice,
+    /// The address of the user's own relay ([`RelayChoice::Own`]).
+    pub relay_url: String,
     /// Chosen tag colors: a theme color name (`blue`, `accent`, ...) or
     /// `#rrggbb`. Tags not listed get an automatic color.
     pub tag_colors: std::collections::BTreeMap<String, String>,
@@ -236,13 +242,63 @@ impl Default for Settings {
             cite_from_library: true,
             vim_mode: true,
             tab_macros: true,
+            your_name: String::new(),
+            relay: RelayChoice::Public,
+            relay_url: String::new(),
             tag_colors: Default::default(),
             macros: crate::editor::snippet::defaults(),
         }
     }
 }
 
+/// Which relay live sessions use, when two computers cannot reach each
+/// other directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum RelayChoice {
+    /// iroh's free public relays.
+    #[default]
+    Public,
+    /// A relay the user runs.
+    Own,
+    /// None: only the same network.
+    Off,
+}
+
+impl RelayChoice {
+    pub const ALL: [RelayChoice; 3] = [RelayChoice::Public, RelayChoice::Own, RelayChoice::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RelayChoice::Public => "iroh's public relays",
+            RelayChoice::Own => "My own relay",
+            RelayChoice::Off => "None (same network only)",
+        }
+    }
+}
+
 impl Settings {
+    /// The relay live sessions use.
+    pub fn relay(&self) -> crate::collab::Relay {
+        match self.relay {
+            RelayChoice::Public => crate::collab::Relay::Public,
+            RelayChoice::Own => crate::collab::Relay::Custom(self.relay_url.trim().to_string()),
+            RelayChoice::Off => crate::collab::Relay::Off,
+        }
+    }
+
+    /// The name others see: the setting, else git's `user.name`, else the
+    /// login name.
+    pub fn display_name(&self) -> String {
+        let n = self.your_name.trim();
+        if !n.is_empty() {
+            return n.to_string();
+        }
+        crate::git::user_name()
+            .or_else(|| std::env::var("USER").ok())
+            .unwrap_or_else(|| "Someone".into())
+    }
+
     /// How git commits and tags are signed.
     pub fn signing(&self) -> crate::git::Signing {
         crate::git::Signing {
@@ -314,6 +370,35 @@ mod layout_tests {
         let mut names: Vec<_> = Layout::ALL.iter().map(|l| l.short()).collect();
         names.dedup();
         assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn collaboration_settings_are_saved_and_default_to_public_relays() {
+        let old: Settings = toml::from_str("autocommit = true\n").unwrap();
+        assert_eq!(old.relay, RelayChoice::Public);
+        assert_eq!(old.relay(), crate::collab::Relay::Public);
+        for r in RelayChoice::ALL {
+            let s = Settings {
+                relay: r,
+                relay_url: "https://relay.example.org".into(),
+                your_name: "Ada".into(),
+                ..Settings::default()
+            };
+            let text = toml::to_string_pretty(&s).unwrap();
+            let back: Settings = toml::from_str(&text).unwrap();
+            assert_eq!(back.relay, r, "{text}");
+            assert_eq!(back.display_name(), "Ada");
+        }
+        let s = Settings {
+            relay: RelayChoice::Own,
+            relay_url: " https://r.example.org ".into(),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.relay(),
+            crate::collab::Relay::Custom("https://r.example.org".into())
+        );
+        assert!(!Settings::default().display_name().is_empty());
     }
 
     #[test]

@@ -18,8 +18,12 @@ use crate::git::{self, Commit, RefName, Refs, Signature};
 use crate::pdf::{PdfAction, PdfViewer, Tint};
 use crate::project::Project;
 use crate::refs_view::{self, ProjectBib, ProjectEntry};
+use crate::share::{self, Incoming};
+use crate::share_view::{self, MergeAction};
 use crate::theme::Colors;
 use crate::util;
+
+mod live_sync;
 
 pub enum WsAction {
     None,
@@ -135,6 +139,18 @@ enum Modal {
     },
 }
 
+/// Change-file work done in the background.
+enum ShareMsg {
+    /// A change file was written.
+    Sent(Result<PathBuf, String>),
+    /// No file was chosen.
+    Cancelled,
+    /// A change file was read and its merge planned.
+    Planned(Result<Incoming, String>),
+    /// The merge is done (a message for the user).
+    Merged(Result<String, String>),
+}
+
 #[derive(Default)]
 struct History {
     commits: Vec<Commit>,
@@ -218,6 +234,16 @@ pub struct Workspace {
     refs_bib: Option<(Instant, ProjectBib)>,
     /// The library (generation, offered or not) given to the completion index.
     index_library: Option<(u64, bool)>,
+    /// Change-file work running in the background.
+    share_rx: Option<Receiver<ShareMsg>>,
+    /// The live session's state in this window.
+    live: live_sync::LiveState,
+    /// Live session host: the project being packed for an allowed guest.
+    admit_rx: Option<Receiver<(String, Result<Vec<u8>, String>)>>,
+    /// Changes from a change file, shown in the merge screen.
+    incoming: Option<Incoming>,
+    /// A change file to get once the project is open (from the home screen).
+    pub pending_changes: Option<PathBuf>,
 }
 
 fn scan(dir: &Path, rel: &Path) -> Vec<Node> {
@@ -395,6 +421,11 @@ impl Workspace {
             refs_open: false,
             refs_bib: None,
             index_library: None,
+            share_rx: None,
+            admit_rx: None,
+            live: Default::default(),
+            incoming: None,
+            pending_changes: None,
             project,
         };
         ws.apply_settings(settings, colors);
@@ -887,7 +918,7 @@ impl Workspace {
     // ------------------------------------------------------------------ git
 
     fn start_commit(&mut self, op: GitOp, message: String, restore_to: Option<(String, String)>) {
-        if self.git_rx.is_some() || self.ref_rx.is_some() {
+        if self.git_busy() {
             return;
         }
         let _ = self.save_all();
@@ -970,7 +1001,16 @@ impl Workspace {
     }
 
     fn git_busy(&self) -> bool {
-        self.git_rx.is_some() || self.ref_rx.is_some()
+        self.git_rx.is_some()
+            || self.ref_rx.is_some()
+            || self.share_rx.is_some()
+            || self.admit_rx.is_some()
+            || self.incoming.is_some()
+    }
+
+    /// A dialog (or the merge screen) is on top of the project.
+    fn overlay_open(&self) -> bool {
+        self.modal.is_some() || self.incoming.is_some()
     }
 
     /// Run a branch or tag operation in the background (it may commit, and
@@ -1142,6 +1182,17 @@ impl Workspace {
             let _ = rx.recv_timeout(Duration::from_secs(10));
         }
         self.wait_for_ref_op(Duration::from_secs(10));
+        // A change file being read or merged finishes first; changes not
+        // merged are dropped.
+        if let Some(rx) = self.share_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(60));
+        }
+        if let Some(rx) = self.admit_rx.take() {
+            let _ = rx.recv_timeout(Duration::from_secs(60));
+        }
+        if self.incoming.take().is_some() {
+            share::drop_incoming(&self.files);
+        }
         if settings.autocommit {
             let _ = git::commit_all(&self.files, "Auto-commit on close");
         }
@@ -1202,6 +1253,169 @@ impl Workspace {
         }
     }
 
+    // ------------------------------------------------------------------ change files
+
+    /// Write the project's history to a change file in Downloads.
+    fn send_changes(&mut self, sh: &mut Shared) {
+        if self.git_busy() {
+            sh.toasts.info("Git is busy. Try again in a moment.");
+            return;
+        }
+        let _ = self.save_all();
+        let p = self.project.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let out = crate::config::downloads_dir();
+            let _ = tx.send(ShareMsg::Sent(share::export(&p, &out)));
+        });
+        self.share_rx = Some(rx);
+    }
+
+    /// Read a change file (asking for one when `file` is `None`) and plan
+    /// merging it.
+    pub fn get_changes(&mut self, sh: &mut Shared, file: Option<PathBuf>) {
+        if self.git_busy() {
+            sh.toasts
+                .info("Finish what git is doing first, then get the changes again.");
+            return;
+        }
+        let _ = self.save_all();
+        let dir = self.files.clone();
+        let scratch = self.project.dir.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let file = match file {
+                Some(f) => f,
+                None => match util::pick_file(
+                    "Get changes from a change file",
+                    "OmaTeX change files",
+                    &[share::EXT, "OMATEX"],
+                ) {
+                    Some(f) => f,
+                    None => {
+                        let _ = tx.send(ShareMsg::Cancelled);
+                        return;
+                    }
+                },
+            };
+            let _ = tx.send(ShareMsg::Planned(share::receive(&dir, &scratch, &file)));
+        });
+        self.share_rx = Some(rx);
+    }
+
+    fn poll_share(&mut self, ctx: &egui::Context, sh: &mut Shared) {
+        let Some(rx) = &self.share_rx else { return };
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(100));
+                return;
+            }
+            Err(_) => ShareMsg::Merged(Err("The git operation stopped unexpectedly".into())),
+        };
+        self.share_rx = None;
+        match msg {
+            ShareMsg::Cancelled => {}
+            ShareMsg::Sent(Ok(out)) => {
+                sh.toasts.push(
+                    format!(
+                        "Saved {}. Send it to your collaborators: they Import it on the home screen, or use Share → Get changes.",
+                        out.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    ToastKind::Success,
+                    Some(out),
+                );
+                self.after_share_commit();
+            }
+            ShareMsg::Sent(Err(e)) => sh.toasts.error(format!("Could not save the changes: {e}")),
+            ShareMsg::Planned(Ok(inc)) => {
+                self.after_share_commit();
+                if inc.plan == share::Plan::UpToDate {
+                    sh.toasts.info(format!(
+                        "You already have all of {}'s changes",
+                        inc.header.sender
+                    ));
+                } else {
+                    self.incoming = Some(inc);
+                }
+            }
+            ShareMsg::Planned(Err(e)) => {
+                self.after_share_commit();
+                sh.toasts.error(e);
+            }
+            ShareMsg::Merged(r) => {
+                match r {
+                    Ok(msg) => sh.toasts.success(msg),
+                    Err(e) => sh.toasts.error(format!("Nothing was merged: {e}")),
+                }
+                // The files on disk may be new.
+                self.reload_changed(true);
+                self.rescan();
+                if self.current.is_none() {
+                    let main = PathBuf::from(&self.project.meta.main_file);
+                    if self.files.join(&main).is_file() {
+                        self.open_file(ctx, &main, None);
+                    }
+                }
+                self.start_compile();
+                self.after_share_commit();
+            }
+        }
+    }
+
+    /// Show the newest version after change-file work committed.
+    /// Live session host: pack the project for the next allowed guest, once
+    /// git is free (packing commits the current work first).
+    fn poll_admit(&mut self, ctx: &egui::Context, sh: &mut Shared) {
+        if let Some(rx) = &self.admit_rx {
+            match rx.try_recv() {
+                Ok((id, project)) => {
+                    self.admit_rx = None;
+                    self.after_share_commit();
+                    sh.live.admit_ready(&id, project, sh.toasts);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(100));
+                }
+                Err(_) => self.admit_rx = None,
+            }
+            return;
+        }
+        if !sh.live.is_for(&self.project.id) || sh.live.to_admit.is_empty() {
+            return;
+        }
+        if self.git_busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        let id = sh.live.to_admit.remove(0);
+        let _ = self.save_all();
+        let p = self.project.clone();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let out = p.dir.join("live-out");
+            let r = share::export(&p, &out).and_then(|file| {
+                let bytes = std::fs::read(&file).map_err(|e| e.to_string());
+                let _ = std::fs::remove_dir_all(&out);
+                bytes
+            });
+            let _ = tx.send((id, r));
+        });
+        self.admit_rx = Some(rx);
+    }
+
+    fn after_share_commit(&mut self) {
+        if let Ok(log) = git::log(&self.files, 1)
+            && let Some(c) = log.first()
+        {
+            self.last_commit = Some((SystemTime::now(), c.short.clone()));
+        }
+        if self.right == RightPane::History {
+            self.load_history();
+        }
+        self.project.touch();
+    }
+
     fn export_version(&self, sh: &mut Shared, hash: &str, short: &str) {
         let dir = crate::config::downloads_dir();
         let _ = std::fs::create_dir_all(&dir);
@@ -1258,6 +1472,15 @@ impl Workspace {
         self.poll_compile(&ctx);
         self.poll_git(&ctx, sh);
         self.poll_refs(&ctx, sh);
+        self.poll_share(&ctx, sh);
+        self.poll_admit(&ctx, sh);
+        self.live_sync(&ctx, sh);
+        // Waits while git is busy (e.g. committing as the project opens).
+        if !self.git_busy()
+            && let Some(file) = self.pending_changes.take()
+        {
+            self.get_changes(sh, Some(file));
+        }
         self.poll_history();
         self.poll_index(&ctx);
         self.sync_library_index(sh);
@@ -1281,12 +1504,18 @@ impl Workspace {
                 .filter(|p| !p.as_os_str().is_empty())
                 .collect()
         });
+        // A dropped change file is merged, not added to the project.
+        let (changes, dropped): (Vec<PathBuf>, Vec<PathBuf>) =
+            dropped.into_iter().partition(|p| share::is_change_file(p));
+        if let Some(file) = changes.first() {
+            self.get_changes(sh, Some(file.clone()));
+        }
         if !dropped.is_empty() {
             self.import_files(dropped, sh);
         }
 
         // Global shortcuts (taken before the editor sees them).
-        if self.modal.is_none() && !self.git_manager {
+        if !self.overlay_open() && !self.git_manager && sh.live.join.is_none() {
             let (format, save, build, refs) = ctx.input_mut(|i| {
                 (
                     i.consume_key(
@@ -1377,7 +1606,7 @@ impl Workspace {
             ui.horizontal(|ui| {
                 // A narrow window (e.g. beside the PDF window) gets icon-only
                 // buttons so the bar does not overlap itself.
-                let compact = ui.available_width() < 1060.0;
+                let compact = ui.available_width() < 900.0;
                 let pick =
                     |full: &'static str, short: &'static str| if compact { short } else { full };
                 if ui
@@ -1412,7 +1641,8 @@ impl Workspace {
                     if ui.button("⚙").on_hover_text("Settings").clicked() {
                         *sh.show_settings = !*sh.show_settings;
                     }
-                    ui.menu_button(pick("⬇ Download", "⬇"), |ui| {
+                    ui.menu_button(pick("⇅ Share", "⇅"), |ui| {
+                        ui.label(RichText::new("Download").small().color(c.dim));
                         if ui.button("Source (.zip)").clicked() {
                             self.export_zip(sh);
                             ui.close();
@@ -1420,6 +1650,65 @@ impl Workspace {
                         if ui.button("PDF").clicked() {
                             self.export_pdf(sh);
                             ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Work with others").small().color(c.dim));
+                        if ui
+                            .button("Send changes as a file…")
+                            .on_hover_text(
+                                "Save this project's versions to a change file in Downloads.\nSend it any way you like; the others get it with Get changes.",
+                            )
+                            .clicked()
+                        {
+                            self.send_changes(sh);
+                            ui.close();
+                        }
+                        if ui
+                            .button("Get changes from a file…")
+                            .on_hover_text(
+                                "Merge a change file someone sent you.\nYou can also drop it onto the window.",
+                            )
+                            .clicked()
+                        {
+                            self.get_changes(sh, None);
+                            ui.close();
+                        }
+                        ui.separator();
+                        ui.label(RichText::new("Live session").small().color(c.dim));
+                        if sh.live.is_for(&self.project.id) {
+                            if ui.button("Show live session").clicked() {
+                                sh.live.window = true;
+                                ui.close();
+                            }
+                        } else if sh.live.active() {
+                            ui.add_enabled(false, egui::Button::new("Start live session…"))
+                                .on_disabled_hover_text("You are in another live session");
+                        } else {
+                            if ui
+                                .button("Start live session…")
+                                .on_hover_text(
+                                    "Get an invite code for this project.\nYou choose who comes in; they get a copy of the project.",
+                                )
+                                .clicked()
+                            {
+                                let (id, name) =
+                                    (self.project.id.clone(), self.project.meta.name.clone());
+                                let doc = self.live_doc_now();
+                                if let Err(e) =
+                                    sh.live.host_session(&ctx, sh.settings, &id, &name, doc)
+                                {
+                                    sh.toasts.error(e);
+                                }
+                                ui.close();
+                            }
+                            if ui
+                                .button("Join a live session…")
+                                .on_hover_text("Join with an invite code someone sent you")
+                                .clicked()
+                            {
+                                sh.live.join = Some(Default::default());
+                                ui.close();
+                            }
                         }
                         ui.separator();
                         if ui.button("Save as template…").clicked() {
@@ -1435,8 +1724,26 @@ impl Workspace {
                         }
                     })
                     .response
-                    .on_hover_text("Download the source or the PDF");
-                    ui.menu_button("Layout", |ui| {
+                    .on_hover_text("Download the source or the PDF, work with others");
+                    if sh.live.active() {
+                        let n = sh.live.peers.len().max(1);
+                        let waiting = !sh.live.knocks.is_empty();
+                        let text = RichText::new(if compact {
+                            "●".to_string()
+                        } else {
+                            format!("● Live ({n})")
+                        })
+                        .color(if waiting { c.warning } else { c.success });
+                        let tip = if waiting {
+                            "Someone is asking to join"
+                        } else {
+                            "The live session: invite code and who is in it"
+                        };
+                        if ui.button(text).on_hover_text(tip).clicked() {
+                            sh.live.window = !sh.live.window;
+                        }
+                    }
+                    ui.menu_button("◫", |ui| {
                         ui.label(RichText::new("Layout").small().color(c.dim));
                         for l in Layout::ALL {
                             if ui
@@ -1533,21 +1840,8 @@ impl Workspace {
                     {
                         self.show_log = !self.show_log;
                     }
-                    egui::ComboBox::from_id_salt("engine")
-                        .selected_text(self.project.meta.engine.label())
-                        .width(90.0)
-                        .show_ui(ui, |ui| {
-                            for e in Engine::ALL {
-                                if ui
-                                    .selectable_value(&mut self.project.meta.engine, e, e.label())
-                                    .changed()
-                                {
-                                    let _ = self.project.save_meta();
-                                    self.start_compile();
-                                }
-                            }
-                        });
-                    ui.menu_button("▾", |ui| {
+                    let engine = self.project.meta.engine;
+                    let menu = ui.menu_button("▾", |ui| {
                         if ui
                             .checkbox(&mut sh.settings.auto_compile, "Auto compile")
                             .changed()
@@ -1574,6 +1868,21 @@ impl Workspace {
                             ui.close();
                         }
                         ui.separator();
+                        ui.label(RichText::new("Engine").small().color(c.dim));
+                        for e in Engine::ALL {
+                            if ui
+                                .selectable_label(self.project.meta.engine == e, e.label())
+                                .clicked()
+                            {
+                                if self.project.meta.engine != e {
+                                    self.project.meta.engine = e;
+                                    let _ = self.project.save_meta();
+                                    self.start_compile();
+                                }
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
                         ui.label(RichText::new("Main document").small().color(c.dim));
                         let mut files = Vec::new();
                         all_files(&self.tree, &mut files);
@@ -1594,6 +1903,10 @@ impl Workspace {
                             }
                         }
                     });
+                    menu.response.on_hover_text(format!(
+                        "Engine ({}), main document, formatting",
+                        engine.label()
+                    ));
                     let compiling = self.compile_rx.is_some();
                     let label = if compiling {
                         format!(
@@ -1608,7 +1921,10 @@ impl Workspace {
                         .fill(c.accent);
                     if ui
                         .add(btn)
-                        .on_hover_text("Ctrl+Enter · :w compiles too")
+                        .on_hover_text(format!(
+                            "Compile with {} (Ctrl+Enter · :w compiles too)",
+                            engine.label()
+                        ))
                         .clicked()
                     {
                         self.recompile_clicked();
@@ -1663,8 +1979,11 @@ impl Workspace {
         }
 
         // The PDF takes keys only when nothing sits on top of it.
-        self.pdf.keys_allowed =
-            self.modal.is_none() && !self.git_manager && !*sh.show_settings && !self.refs_open;
+        self.pdf.keys_allowed = !self.overlay_open()
+            && !self.git_manager
+            && !*sh.show_settings
+            && !self.refs_open
+            && sh.live.join.is_none();
 
         // ---------------------------------------------------------------- right pane
         // History takes the PDF's place; with no PDF pane it opens on the right.
@@ -1723,10 +2042,11 @@ impl Workspace {
         // ---------------------------------------------------------------- editor
         if !pdf_only {
             egui::CentralPanel::no_frame().show(ui, |ui| {
-            let active = self.modal.is_none()
+            let active = !self.overlay_open()
                 && !self.git_manager
                 && !*sh.show_settings
-                && !self.refs_open;
+                && !self.refs_open
+                && sh.live.join.is_none();
             let font = sh.settings.editor_font_size;
             let cur = self.current.clone();
             let mut effects = Vec::new();
@@ -1734,6 +2054,7 @@ impl Workspace {
             self.vim.can_format = cur.as_deref().is_some_and(is_tex_source);
         self.vim.spell_file = cur.as_deref().is_some_and(is_prose_source);
             self.vim.comment = cur.as_deref().and_then(comment_marker).map(String::from);
+            let carets = self.live_carets(sh);
             match cur.as_ref().and_then(|c| self.docs.get_mut(c)) {
                 Some(Doc::Text { buf, .. }) => {
                     // Errors and warnings from the last compile, for the gutter.
@@ -1758,6 +2079,7 @@ impl Workspace {
                             m.1.push_str(&e.message);
                         }
                     }
+                    self.view.remote = carets;
                     let out = self.view.show(ui, buf, &mut self.vim, &c, font, active);
                     effects = out.effects;
                     edited = out.edited;
@@ -1932,6 +2254,26 @@ impl Workspace {
             self.refs_window(&ctx, sh, &c);
         }
         self.modals(&ctx, sh, &c);
+        if let Some(inc) = &mut self.incoming {
+            match share_view::merge_screen(&ctx, &c, inc) {
+                MergeAction::None => {}
+                MergeAction::Cancel => {
+                    self.incoming = None;
+                    share::drop_incoming(&self.files);
+                    sh.toasts.info("Nothing was merged");
+                }
+                MergeAction::Merge => {
+                    if let Some(inc) = self.incoming.take() {
+                        let dir = self.files.clone();
+                        let (tx, rx) = channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(ShareMsg::Merged(share::finish(&dir, &inc)));
+                        });
+                        self.share_rx = Some(rx);
+                    }
+                }
+            }
+        }
         if matches!(action, WsAction::Home) {
             self.stash_cursor();
         }
