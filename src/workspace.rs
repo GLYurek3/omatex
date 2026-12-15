@@ -1457,6 +1457,25 @@ impl Workspace {
                     })
                     .response
                     .on_hover_text(format!("Layout: {}", layout.label()));
+                    // Editor only and PDF only swap with one click.
+                    if let Some(other) = layout.swap() {
+                        let text = if compact {
+                            "⇄".to_string()
+                        } else {
+                            format!("⇄ {}", other.label())
+                        };
+                        if ui
+                            .button(text)
+                            .on_hover_text(format!(
+                                "Switch to {} (:layout {})",
+                                other.label(),
+                                other.short()
+                            ))
+                            .clicked()
+                        {
+                            want_layout = Some(other);
+                        }
+                    }
                     if ui
                         .selectable_label(self.refs_open, pick("📖 References", "📖"))
                         .on_hover_text("Cite and manage references (Ctrl+Shift+R, :Refs)")

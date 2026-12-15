@@ -124,6 +124,16 @@ impl Layout {
             Layout::PdfWindow => "window",
         }
     }
+
+    /// The other one-pane layout: Editor only and PDF only swap with one
+    /// click. The two-pane layouts have nothing to swap with.
+    pub fn swap(self) -> Option<Layout> {
+        match self {
+            Layout::EditorOnly => Some(Layout::PdfOnly),
+            Layout::PdfOnly => Some(Layout::EditorOnly),
+            Layout::Split | Layout::PdfWindow => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -304,6 +314,14 @@ mod layout_tests {
         let mut names: Vec<_> = Layout::ALL.iter().map(|l| l.short()).collect();
         names.dedup();
         assert_eq!(names.len(), 4);
+    }
+
+    #[test]
+    fn only_the_one_pane_layouts_swap() {
+        assert_eq!(Layout::EditorOnly.swap(), Some(Layout::PdfOnly));
+        assert_eq!(Layout::PdfOnly.swap(), Some(Layout::EditorOnly));
+        assert_eq!(Layout::Split.swap(), None);
+        assert_eq!(Layout::PdfWindow.swap(), None);
     }
 }
 
