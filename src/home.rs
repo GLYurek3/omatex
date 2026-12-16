@@ -1403,8 +1403,25 @@ pub fn home_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared) -> Option
 }
 
 fn templates_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared, c: &Colors) {
-    ui.label(RichText::new("Templates").heading().strong());
-    ui.label(RichText::new("Start a project from a template. Make your own with “Save as template” on any project.").color(c.dim));
+    let ids: Vec<String> = st.templates.iter().map(|t| t.id.clone()).collect();
+    let custom_order = !sh.store.template_order().is_empty();
+    // A new order for the templates (from a drop or the menu).
+    let mut reorder: Option<Vec<String>> = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Templates").heading().strong());
+        if custom_order {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Reset order")
+                    .on_hover_text("Put the templates back in the usual order")
+                    .clicked()
+                {
+                    reorder = Some(Vec::new());
+                }
+            });
+        }
+    });
+    ui.label(RichText::new("Start a project from a template. Make your own with “Save as template” on any project. Drag a card to change the order.").color(c.dim));
     ui.add_space(14.0);
     let mut delete = None;
     egui::ScrollArea::vertical()
@@ -1424,13 +1441,115 @@ fn templates_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared, c: &Colo
                         egui::pos2(row.left() + i as f32 * (card_w + gap), row.top()),
                         egui::vec2(card_w, card_h),
                     );
+                    // The whole card can be dragged (its buttons still
+                    // click), and right-clicked for the order menu.
+                    let card = ui.interact(
+                        r,
+                        egui::Id::unique(("template-card", &t.id)),
+                        Sense::click_and_drag(),
+                    );
+                    if card.drag_started() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), t.id.clone());
+                    }
+                    let dragging = card.dragged();
                     ui.painter().rect(
                         r,
                         0.0,
-                        c.panel,
-                        egui::Stroke::new(1.0, c.border),
+                        if dragging { c.raised } else { c.panel },
+                        egui::Stroke::new(1.0, if dragging { c.accent } else { c.border }),
                         egui::StrokeKind::Inside,
                     );
+                    if dragging {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        // The card's name follows the pointer.
+                        if let Some(at) = ui.ctx().pointer_interact_pos() {
+                            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                                egui::Order::Tooltip,
+                                egui::Id::unique("template-drag-ghost"),
+                            ));
+                            let g = painter.layout_no_wrap(
+                                t.meta.name.clone(),
+                                egui::TextStyle::Button.resolve(ui.style()),
+                                c.bright,
+                            );
+                            let gr = Rect::from_min_size(
+                                at + egui::vec2(12.0, 8.0),
+                                g.size() + egui::vec2(16.0, 10.0),
+                            );
+                            painter.rect(
+                                gr,
+                                3.0,
+                                c.raised,
+                                egui::Stroke::new(1.0, c.accent),
+                                egui::StrokeKind::Inside,
+                            );
+                            painter.galley(gr.min + egui::vec2(8.0, 5.0), g, c.bright);
+                        }
+                    } else if card.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                    // Where a dragged card would go: a line before or after this one.
+                    let dragged = card.dnd_hover_payload::<String>().filter(|p| **p != t.id);
+                    if let Some(at) = ui.ctx().pointer_hover_pos().filter(|_| dragged.is_some()) {
+                        let after = at.x > r.center().x;
+                        let x = if after {
+                            r.right() + gap / 2.0
+                        } else {
+                            r.left() - gap / 2.0
+                        };
+                        ui.painter().line_segment(
+                            [egui::pos2(x, r.top()), egui::pos2(x, r.bottom())],
+                            egui::Stroke::new(3.0, c.accent),
+                        );
+                    }
+                    if let Some(what) = card.dnd_release_payload::<String>()
+                        && *what != t.id
+                    {
+                        let after = ui
+                            .ctx()
+                            .pointer_interact_pos()
+                            .is_some_and(|at| at.x > r.center().x);
+                        reorder = Some(moved(&ids, &what, &t.id, after));
+                    }
+                    card.context_menu(|ui| {
+                        let at = ids.iter().position(|id| *id == t.id).unwrap_or(0);
+                        let last = ids.len().saturating_sub(1);
+                        if ui
+                            .add_enabled(at > 0, egui::Button::new("Move earlier"))
+                            .clicked()
+                        {
+                            reorder = Some(moved(&ids, &t.id, &ids[at - 1], false));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(at < last, egui::Button::new("Move later"))
+                            .clicked()
+                        {
+                            reorder = Some(moved(&ids, &t.id, &ids[at + 1], true));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(at > 0, egui::Button::new("Move to the start"))
+                            .clicked()
+                        {
+                            reorder = Some(moved(&ids, &t.id, &ids[0], false));
+                            ui.close();
+                        }
+                        if ui
+                            .add_enabled(at < last, egui::Button::new("Move to the end"))
+                            .clicked()
+                        {
+                            reorder = Some(moved(&ids, &t.id, &ids[last], true));
+                            ui.close();
+                        }
+                        if custom_order {
+                            ui.separator();
+                            if ui.button("Reset order").clicked() {
+                                reorder = Some(Vec::new());
+                                ui.close();
+                            }
+                        }
+                    });
                     let inner = r.shrink(14.0);
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -1499,7 +1618,28 @@ fn templates_ui(st: &mut HomeState, ui: &mut egui::Ui, sh: &mut Shared, c: &Colo
     if let Some(m) = delete {
         st.modal = Some(m);
     }
-    let _ = sh;
+    if let Some(order) = reorder {
+        match sh.store.set_template_order(&order) {
+            Ok(()) => st.templates = sh.store.templates(),
+            Err(e) => sh.toasts.error(format!("Could not save the order: {e}")),
+        }
+    }
+}
+
+/// `ids` with `what` moved next to `target`: just after it when `after`,
+/// otherwise just before it.
+fn moved(ids: &[String], what: &str, target: &str, after: bool) -> Vec<String> {
+    let mut out: Vec<String> = ids.iter().filter(|id| *id != what).cloned().collect();
+    if !ids.iter().any(|id| id == what) {
+        return ids.to_vec();
+    }
+    let at = match out.iter().position(|id| id == target) {
+        Some(i) if after => i + 1,
+        Some(i) => i,
+        None => return ids.to_vec(),
+    };
+    out.insert(at, what.to_string());
+    out
 }
 
 fn modals(st: &mut HomeState, ctx: &egui::Context, sh: &mut Shared, c: &Colors) -> Option<String> {
@@ -2481,5 +2621,24 @@ fn keys_help(ctx: &egui::Context, c: &Colors, vim: bool, toggle: bool, open: &mu
     });
     if resp.should_close() || (toggle && again) {
         *open = false;
+    }
+}
+
+#[cfg(test)]
+mod template_order_tests {
+    use super::*;
+
+    #[test]
+    fn moving_a_template_next_to_another() {
+        let ids: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(moved(&ids, "d", "a", false), v(&["d", "a", "b", "c"]));
+        assert_eq!(moved(&ids, "a", "d", true), v(&["b", "c", "d", "a"]));
+        assert_eq!(moved(&ids, "a", "c", false), v(&["b", "a", "c", "d"]));
+        assert_eq!(moved(&ids, "c", "a", true), v(&["a", "c", "b", "d"]));
+        // Onto itself, or with an id that is not there: nothing moves.
+        assert_eq!(moved(&ids, "b", "b", true), ids);
+        assert_eq!(moved(&ids, "x", "a", false), ids);
+        assert_eq!(moved(&ids, "a", "x", false), ids);
     }
 }

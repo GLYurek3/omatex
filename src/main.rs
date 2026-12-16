@@ -19,6 +19,8 @@ mod library;
 mod live;
 mod livedoc;
 mod merge3;
+mod outline;
+mod review;
 mod spell;
 mod templates;
 mod theme;

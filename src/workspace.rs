@@ -24,6 +24,7 @@ use crate::theme::Colors;
 use crate::util;
 
 mod live_sync;
+mod review_ui;
 
 pub enum WsAction {
     None,
@@ -238,6 +239,17 @@ pub struct Workspace {
     share_rx: Option<Receiver<ShareMsg>>,
     /// The live session's state in this window.
     live: live_sync::LiveState,
+    /// The file outline under the file tree.
+    outline: crate::outline::Outline,
+    /// The outline's height when open, and whether it was open last frame
+    /// (reopening brings back that height).
+    outline_h: Option<f32>,
+    outline_was_open: bool,
+    /// Tracked changes and comments (Overleaf's review).
+    review: crate::review::Review,
+    review_ui: review_ui::ReviewUi,
+    /// Who this frame's edits are tracked for (Reviewing mode).
+    review_who: Option<crate::review::Who>,
     /// Live session host: the project being packed for an allowed guest.
     admit_rx: Option<Receiver<(String, Result<Vec<u8>, String>)>>,
     /// Changes from a change file, shown in the merge screen.
@@ -424,10 +436,19 @@ impl Workspace {
             share_rx: None,
             admit_rx: None,
             live: Default::default(),
+            outline: Default::default(),
+            outline_h: None,
+            outline_was_open: false,
+            review: crate::review::Review::load(&project.dir.join("review.json")),
+            review_ui: Default::default(),
+            review_who: None,
             incoming: None,
             pending_changes: None,
             project,
         };
+        // Open the review panel when there is something to review.
+        let (changes, threads) = ws.review_counts();
+        ws.review_ui.open = changes + threads > 0;
         ws.apply_settings(settings, colors);
         // Expand the folders of the main file.
         let main = PathBuf::from(&ws.project.meta.main_file);
@@ -782,7 +803,14 @@ impl Workspace {
                         &text[..]
                     };
                     if body != buf.to_string() {
+                        // Edits from outside are not tracked; ours before
+                        // them are.
+                        let who = self.review_who.as_ref();
+                        let a = review_ui::seen(&mut self.review, rel, buf, who);
                         buf.replace_all(body, *cursor);
+                        if a | review_ui::seen(&mut self.review, rel, buf, None) {
+                            self.review_ui.touch();
+                        }
                     }
                     buf.mark_saved();
                     *eol = new_eol;
@@ -1175,6 +1203,7 @@ impl Workspace {
         self.closed = true;
         self.stash_cursor();
         let _ = self.save_all();
+        self.review_save_quietly();
         self.save_positions();
         self.compile_stop.stop();
         // Wait for a running commit so two never race.
@@ -1469,6 +1498,8 @@ impl Workspace {
     pub fn ui(&mut self, ui: &mut egui::Ui, sh: &mut Shared) -> WsAction {
         let ctx = ui.ctx().clone();
         let mut action = WsAction::None;
+        self.review_begin_frame(sh);
+        self.review_sweep(sh);
         self.poll_compile(&ctx);
         self.poll_git(&ctx, sh);
         self.poll_refs(&ctx, sh);
@@ -1536,6 +1567,36 @@ impl Workspace {
                 } else {
                     self.open_refs(sh);
                 }
+            }
+            // Overleaf's review keys. Ctrl+J is Vim's when Vim keys are on
+            // (:review toggles the panel there).
+            let vim_keys = sh.settings.vim_mode;
+            let (comment, track, panel) = ctx.input_mut(|i| {
+                let comment = i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::C,
+                );
+                if comment {
+                    // Ctrl+Shift+C also arrives as a copy.
+                    i.events.retain(|e| !matches!(e, egui::Event::Copy));
+                }
+                (
+                    comment,
+                    i.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::A,
+                    ),
+                    !vim_keys && i.consume_key(egui::Modifiers::COMMAND, egui::Key::J),
+                )
+            });
+            if comment {
+                self.review_start_comment(sh);
+            }
+            if track {
+                self.review_command(sh, "track");
+            }
+            if panel {
+                self.review_ui.open = !self.review_ui.open;
             }
             if format {
                 self.format_current(sh, true);
@@ -1794,6 +1855,36 @@ impl Workspace {
                             self.open_refs(sh);
                         }
                     }
+                    // Review: the panel, and the mode when it is not Editing.
+                    let (changes, threads) = self.review_counts();
+                    let (icon, word, color) = match self.review.mode {
+                        crate::review::Mode::Editing => ("💬", "Review", None),
+                        crate::review::Mode::Reviewing => ("💬", "Reviewing", Some(c.success)),
+                        crate::review::Mode::Viewing => ("👁", "Viewing", Some(c.warning)),
+                    };
+                    let n = changes + threads;
+                    let mut text = if compact {
+                        icon.to_string()
+                    } else {
+                        format!("{icon} {word}")
+                    };
+                    if n > 0 {
+                        text.push_str(&format!(" {n}"));
+                    }
+                    let mut rt = RichText::new(text);
+                    if let Some(col) = color {
+                        rt = rt.color(col);
+                    }
+                    let keys = if sh.settings.vim_mode { ":review" } else { "Ctrl+J" };
+                    if ui
+                        .selectable_label(self.review_ui.open, rt)
+                        .on_hover_text(format!(
+                            "Review: tracked changes and comments ({keys})\n{changes} changes · {threads} open comments"
+                        ))
+                        .clicked()
+                    {
+                        self.review_ui.open = !self.review_ui.open;
+                    }
                     let hist = ui
                         .selectable_label(
                             self.right == RightPane::History,
@@ -1974,6 +2065,7 @@ impl Workspace {
                         .inner_margin(egui::Margin::symmetric(6, 8)),
                 )
                 .show(ui, |ui| {
+                    self.outline_panel(ui, sh, &c);
                     self.tree_panel(ui, &ctx, sh, &c);
                 });
         }
@@ -2041,7 +2133,25 @@ impl Workspace {
 
         // ---------------------------------------------------------------- editor
         if !pdf_only {
-            egui::CentralPanel::no_frame().show(ui, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |outer| {
+            // The review panel takes the right side, beside the text.
+            let full = outer.available_rect_before_wrap();
+            let text_doc = matches!(
+                self.current.as_ref().and_then(|c| self.docs.get(c)),
+                Some(Doc::Text { .. })
+            );
+            let review_w = if self.review_ui.open && text_doc {
+                review_ui::PANEL_W.min(full.width() * 0.45)
+            } else {
+                0.0
+            };
+            let ed_rect = egui::Rect::from_min_max(
+                full.min,
+                egui::pos2(full.right() - review_w, full.bottom()),
+            );
+            let mut ed_ui =
+                outer.new_child(egui::UiBuilder::new().max_rect(ed_rect).layout(*outer.layout()));
+            let ui = &mut ed_ui;
             let active = !self.overlay_open()
                 && !self.git_manager
                 && !*sh.show_settings
@@ -2055,6 +2165,10 @@ impl Workspace {
         self.vim.spell_file = cur.as_deref().is_some_and(is_prose_source);
             self.vim.comment = cur.as_deref().and_then(comment_marker).map(String::from);
             let carets = self.live_carets(sh);
+            let marks = cur
+                .as_ref()
+                .map(|r| self.review_marks(r, &c))
+                .unwrap_or_default();
             match cur.as_ref().and_then(|c| self.docs.get_mut(c)) {
                 Some(Doc::Text { buf, .. }) => {
                     // Errors and warnings from the last compile, for the gutter.
@@ -2080,6 +2194,7 @@ impl Workspace {
                         }
                     }
                     self.view.remote = carets;
+                    self.view.review = marks;
                     let out = self.view.show(ui, buf, &mut self.vim, &c, font, active);
                     effects = out.effects;
                     edited = out.edited;
@@ -2198,6 +2313,7 @@ impl Workspace {
                             .set_message(format!("E499: Invalid file name: {name}"), true),
                     },
                     Effect::References => self.open_refs(sh),
+                    Effect::Review(arg) => self.review_command(sh, &arg),
                     Effect::CiteFromLibrary(key) => {
                         match self.add_to_project(std::slice::from_ref(&key), sh.library) {
                             Ok((file, added)) if !added.is_empty() => self.vim.set_message(
@@ -2210,6 +2326,14 @@ impl Workspace {
                     }
                     _ => {}
                 }
+            }
+                    if review_w > 0.0 {
+                let r = egui::Rect::from_min_max(
+                    egui::pos2(full.right() - review_w, full.top()),
+                    full.max,
+                );
+                let mut pui = outer.new_child(egui::UiBuilder::new().max_rect(r));
+                self.review_panel(&mut pui, &ctx, sh, &c);
             }
         });
         }
@@ -2274,6 +2398,8 @@ impl Workspace {
                 }
             }
         }
+        // What was typed this frame, before it goes out to a live session.
+        self.review_sweep(sh);
         if matches!(action, WsAction::Home) {
             self.stash_cursor();
         }
@@ -2599,6 +2725,102 @@ impl Workspace {
                 }
             });
         jump
+    }
+
+    /// The file outline, at the bottom of the file tree's column (as in
+    /// Overleaf). Its top edge can be dragged; its header folds it away.
+    fn outline_panel(&mut self, ui: &mut egui::Ui, sh: &mut Shared, c: &Colors) {
+        let open = sh.settings.outline_open;
+        // The header button and the frame's margins.
+        let header_h = ui.text_style_height(&egui::TextStyle::Button)
+            + 2.0 * ui.spacing().button_padding.y
+            + ui.spacing().item_spacing.y
+            + 10.0;
+        let mut panel = egui::Panel::bottom("ws-outline").frame(
+            egui::Frame::new()
+                .fill(c.panel)
+                .inner_margin(egui::Margin::symmetric(0, 4)),
+        );
+        let max_h = (ui.available_height() - 120.0).max(header_h + 40.0);
+        panel = if open {
+            let h = self
+                .outline_h
+                .unwrap_or((ui.available_height() * 0.4).max(120.0))
+                .clamp(header_h + 40.0, max_h);
+            let panel = panel
+                .resizable(true)
+                .default_size(h)
+                .min_size(header_h + 40.0)
+                .max_size(max_h);
+            if self.outline_was_open {
+                panel
+            } else {
+                panel.exact_size(h)
+            }
+        } else {
+            panel.resizable(false).exact_size(header_h)
+        };
+        let mut jump = None;
+        let shown = panel.show(ui, |ui| {
+            let caret = if open { "▾" } else { "▸" };
+            let header = ui
+                .add(
+                    egui::Button::new(
+                        RichText::new(format!("{caret} File outline"))
+                            .strong()
+                            .color(c.fg),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(egui::Stroke::NONE),
+                )
+                .on_hover_text(
+                    "The sections of the open file. Click one to go to it.\n\
+                     Sections in files you \\input or \\include are not shown.",
+                );
+            if header.clicked() {
+                sh.settings.outline_open = !open;
+                sh.settings_changed = true;
+            }
+            if !open {
+                return;
+            }
+            let cursor = (self.vim.cursor.line, self.vim.cursor.col);
+            // Fills the panel whatever it shows, so its height stays put.
+            egui::ScrollArea::vertical()
+                .id_salt("outline-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    let note = |ui: &mut egui::Ui, t: &str| {
+                        ui.label(RichText::new(t).small().color(c.faint));
+                    };
+                    let Some(rel) = self.current.clone() else {
+                        return note(ui, "Open a file to see its outline");
+                    };
+                    let Some(Doc::Text { buf, .. }) = self.docs.get(&rel) else {
+                        return note(ui, "No outline for this file");
+                    };
+                    if !is_tex_source(&rel) {
+                        return note(ui, "The outline is for .tex files");
+                    }
+                    jump = self
+                        .outline
+                        .ui(ui, c, &rel, buf.version(), || buf.to_string(), cursor);
+                });
+        });
+        if open && self.outline_was_open {
+            self.outline_h = Some(shown.response.rect.height());
+        }
+        self.outline_was_open = open;
+        // Like clicking the heading in the editor: the cursor goes there.
+        if let Some((line, col)) = jump
+            && let Some(rel) = &self.current
+            && let Some(Doc::Text { buf, .. }) = self.docs.get(rel)
+        {
+            self.vim.click(buf, Pos::new(line, col));
+            self.view.center_cursor();
+            self.view.focus();
+        }
     }
 
     fn tree_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
@@ -4187,6 +4409,10 @@ impl Workspace {
                         }
                     }
                 }
+                // Comments and tracked changes go with the file.
+                self.review
+                    .rename(&review_ui::key_of(&rel), &review_ui::key_of(&new_rel));
+                self.review_ui.touch();
                 let main = PathBuf::from(&self.project.meta.main_file);
                 if let Ok(rest) = main.strip_prefix(&rel) {
                     let nm = if rest.as_os_str().is_empty() {

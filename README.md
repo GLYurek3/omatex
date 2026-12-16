@@ -7,8 +7,9 @@ An latex editor made in MY image, tuned for Omarchy, and inspired by Overleaf.
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
 - **Import from zip**: bring in a project from Overleaf or anywhere else with **Import**, or drop `.zip` files onto the home screen.
 - **Working with others, no server needed**: send your changes as one file by any route you like (email, chat, a USB stick). The others merge it, settling any clashes line by line. Or start a **live session**: others join with an invite code you approve, over an encrypted peer-to-peer connection.
-- **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template.
-- **Project view**: file tree, a Vim editor and a live PDF preview with SyncTeX in both directions. Layouts as in Overleaf: split view, editor only, PDF only, or the PDF in a separate window.
+- **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template, and drag the templates into the order you like.
+- **Reviewing, as in Overleaf**: track changes, comments with replies, and accept or reject, each person in their own colour. Editing, Reviewing and Viewing modes. Works in live sessions too.
+- **Project view**: file tree with the file outline under it, a Vim editor and a live PDF preview with SyncTeX in both directions. Layouts as in Overleaf: split view, editor only, PDF only, or the PDF in a separate window.
 - **Spell checking** in English: misspelled words get a red underline; right-click one (or `z=`) for suggestions. Commands, math, labels, citations and file names are not checked.
 - **History in git**: every project is a git repository. Changes are committed automatically every minute (you can change this), plus snapshots before risky operations. You can browse diffs, restore a version or download any version.
 - **Follows Omarchy live**: colours from the current theme (made with Lumon in mind), the Omarchy monospace font, text size and corner rounding. Switching themes restyles the open window immediately.
@@ -80,6 +81,8 @@ omatex --list          print all projects
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
 | PDF keys | Click the PDF to give it the keyboard (a thin line shows it has it); `Esc` or a click in the editor gives it back. In **PDF only** and in its own window it always has the keyboard. With Vim keys: `j`/`k` scroll, `h`/`l` move sideways, `Ctrl-d`/`Ctrl-u` half a screen, `Ctrl-f`/`Ctrl-b` and `Space`/`Shift+Space` a screen, `J`/`K` next and previous page, `gg`/`G` first and last page, `12G` (or `12gg`) page 12, `+`/`-` zoom, `=` fit width. Counts work (`3j`). Without Vim keys: arrows, `Page Up`/`Page Down`, `Space`/`Shift+Space`, `Home`/`End` for the first and last page, and `+`/`-`/`=` for zoom. |
 | Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ▾ menu. Settings can also format on every save. See [Formatter](#formatter). |
+| File outline | Under the file tree, as in Overleaf: the sections of the open `.tex` file (`\part`, `\chapter`, `\section` down to `\subparagraph`), nested. Click one to go to it; the section the cursor is in is highlighted. Click **File outline** to fold it away, and drag the line above it to give it more or less room. Sections in files you `\input` or `\include` are not shown, as in Overleaf. |
+| Review | **💬 Review** in the top bar, `Ctrl+J` (without Vim keys) or `:review` opens the review panel beside the editor: tracked changes and comments, each next to its text. See [Reviewing](#reviewing). |
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
 | History | **History** lists every version by day, with its branches and tags. Select one to see its diff and whether it is signed, then **Restore** it, **Download** it as a zip, **Tag** it or **Branch from here**. A restore never loses anything: the current state is committed first. |
 | Branches and tags | The **🔀 branch** button in History opens **Branches & tags**; see [Branches, tags and signing](#branches-tags-and-signing). |
@@ -111,6 +114,7 @@ The editor uses its own Vim engine. It supports:
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
   - `:Refs` (also `:refs`, `:Cite`, `:Bib`) opens the citation manager.
+  - `:review` opens or closes the review panel; `:review comment` comments on the selection, `:review track` turns track changes on and off, and `:review editing`, `:review reviewing`, `:review viewing` pick the mode.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
   - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, `sw=N` and `tw=N` (break lines past column N while typing; 0 is off).
 - **Clipboard:**
@@ -168,6 +172,24 @@ The button with the current branch's name at the top of History opens **Branches
 - **Tags** name a version, such as `submitted` or `v1.0`, with an optional message. Make one with **New tag** or **Tag this version** in History. **Show** selects the tagged version in History.
 - **Signing**: turn on **Sign commits and tags with GPG** in Settings → **History & signing**, then pick a key, or leave the key on git's `user.signingkey`. Every commit is then signed, including automatic ones, as are tags. History shows each version's signature. GPG may ask for your passphrase (through pinentry) when its cache runs out. If signing fails, the commit is not made and you see why.
 
+## Reviewing
+
+Reviewing works like Overleaf's: changes are tracked, comments sit beside the text they are about, and everything is accepted or rejected one at a time or all at once. Open the review panel with **💬 Review** in the top bar, `Ctrl+J` without Vim keys, or `:review`. Every change and comment is shown on a card lined up with its line in the editor; click a card to go to its text. The panel opens by itself when a project has changes or comments to look at.
+
+**Modes.** The menu at the top of the panel switches between the three modes Overleaf has:
+
+| Mode | What it does |
+|---|---|
+| **Editing** | Edits are not tracked (the usual way). |
+| **Reviewing** | Track changes is on: what you type is shown as an insertion, in your colour and underlined, and what you delete stays visible as a marker (point at it to see the text). `Ctrl+Shift+A` or `:review track` turns it on and off. |
+| **Viewing** | The files are read-only: edits are undone at once. Comments still work. |
+
+**Accepting and rejecting.** Each change card has **✔** (accept: the text stays as it is now) and **✖** (reject: the insertion is taken out, or the deleted text comes back). Select some text to accept or reject all the changes in it at once. **Overview** lists every file's changes and comments, with **Accept all** and **Reject all** (after asking). Typing inside your own insertion just makes it longer, and putting back text you deleted takes the deletion away; undo does the same.
+
+**Comments.** Select some text, then **💬 Add comment** in the panel, `Ctrl+Shift+C` or `:review comment`. Type the comment and press `Enter` (`Shift+Enter` for a new line, `Esc` to cancel). Commented text is shaded. Anyone can reply under a comment; the **⋯** menu on your own messages edits or deletes them. **✔** resolves a comment, and the **✔ N** tab lists the resolved ones, where they can be re-opened or deleted.
+
+Changes and comments follow the text as it is edited, also by others and by programs outside OmaTeX. They are kept in the project (in `review.json`, next to `project.toml`, not in git), so they are still there next time. Names are your name from Settings → **Working with others** (or your git name).
+
 ## Working with others
 
 OmaTeX needs no server to share a project: changes travel as a **change file** (`.omatex`) that you send any way you like.
@@ -194,6 +216,8 @@ A live session connects OmaTeX windows over the internet, still without a server
 3. **In the session**: the person who joins gets the project with its full history. If they already have it, their own work is first saved as a version (`Snapshot before joining … live session`, in History), then their copy takes the session's text. The **●** button in the top bar shows the session window: who is in it, **Remove** (host) and **End session** / **Leave session**.
 
 Everyone edits the same files at once. What you type reaches the others as you type it, and changes never clash: two people typing in the same line both keep their words. Each person's cursor and selection are shown in their colour, with their name above it. Files added, changed or deleted in the project folder (by OmaTeX or another program) are shared too, within about a second.
+
+**Reviewing** works in a session too: tracked changes and comments go to everyone along with the text, each in its author's colour. Each person picks their own mode, so one can review while another edits. Accepting, rejecting, replying and resolving reach the others at once. When you join, the session's changes and comments replace your own for the files it shares.
 
 **Undo** takes back only your own typing, never someone else's. When the session ends, undo history from the session is cleared, so it cannot bring back text over others' changes.
 
@@ -344,6 +368,10 @@ Right-click a project for every action (pin, rename, tags, copy, save as templat
 
 Pinned projects stay at the top of the list, above a line, in whichever order you sort by. Pin one with the 📌 beside its name (it shows when you point at the row), **Pin to top** in its right-click menu, or `p`. Click the pin again to unpin. Pinning doesn't change a project's "last modified" date.
 
+## Ordering templates
+
+On the **Templates** page, drag a card to where you want it; a line shows where it will go. Right-click a card for **Move earlier**, **Move later**, **Move to the start** and **Move to the end**. **New Project** lists the templates in the same order. **Reset order** (at the top of the page, once you have changed it) goes back to the usual order. Templates you add later go after the ones you placed.
+
 ## Quick actions and tag colors
 
 Each project row ends with icon buttons. Point at one to see what it does:
@@ -374,9 +402,11 @@ Right-click a tag, in the sidebar or on a project, to pick its color. The eight 
 ```
 ~/.local/share/omatex/projects/<id>/project.toml   name, tags, archived/trashed, engine, main file
 ~/.local/share/omatex/projects/<id>/positions.toml the open file and cursor positions from last time
+~/.local/share/omatex/projects/<id>/review.json    tracked changes and comments (see Reviewing)
 ~/.local/share/omatex/projects/<id>/files/         your sources: a normal git repository
 ~/.local/share/omatex/projects/<id>/build/         latexmk output (PDF, logs, SyncTeX)
 ~/.local/share/omatex/templates/<id>/              your templates
+~/.local/share/omatex/templates/order.txt          the order you dragged the templates into
 ~/.local/share/omatex/dictionary.txt               your spelling dictionary
 ~/.local/share/omatex/library.bib                  your reference library (BibTeX)
 ~/.config/omatex/config.toml                       settings, including your Tab macros

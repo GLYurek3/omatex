@@ -287,7 +287,49 @@ impl Store {
         }
         user.sort_by_key(|a| a.meta.name.to_lowercase());
         out.extend(user);
+        // The order the user chose; templates it does not name (new ones)
+        // come after, in the usual order.
+        let order = self.template_order();
+        if !order.is_empty() {
+            let rank = |id: &str| order.iter().position(|o| o == id).unwrap_or(usize::MAX);
+            // A stable sort keeps the usual order among the unnamed.
+            out.sort_by_key(|t| rank(&t.id));
+        }
         out
+    }
+
+    fn template_order_path(&self) -> PathBuf {
+        self.templates_dir().join("order.txt")
+    }
+
+    /// The template ids in the order the user put them (empty: the usual
+    /// order, built-in ones first).
+    pub fn template_order(&self) -> Vec<String> {
+        std::fs::read_to_string(self.template_order_path())
+            .map(|s| {
+                s.lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Remember the order of the templates; an empty list goes back to the
+    /// usual order.
+    pub fn set_template_order(&self, ids: &[String]) -> Result<(), String> {
+        let path = self.template_order_path();
+        if ids.is_empty() {
+            return match std::fs::remove_file(&path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            };
+        }
+        std::fs::create_dir_all(self.templates_dir()).map_err(|e| e.to_string())?;
+        let mut text = ids.join("\n");
+        text.push('\n');
+        util::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Create a project from a template (built-in or user).
@@ -526,6 +568,40 @@ mod tests {
         // A broken file is ignored.
         std::fs::write(p.dir.join("positions.toml"), "saved = [").unwrap();
         assert_eq!(p.load_positions(), None);
+    }
+
+    #[test]
+    fn templates_keep_the_order_the_user_chose() {
+        let d = tempfile::tempdir().unwrap();
+        let store = Store::open(d.path().to_path_buf()).unwrap();
+        let usual: Vec<String> = store.templates().into_iter().map(|t| t.id).collect();
+        assert!(usual.len() > 3);
+        assert!(store.template_order().is_empty());
+        // The last built-in one first, then the first.
+        let chosen = vec![usual[usual.len() - 1].clone(), usual[0].clone()];
+        store.set_template_order(&chosen).unwrap();
+        let now: Vec<String> = store.templates().into_iter().map(|t| t.id).collect();
+        assert_eq!(now[..2], chosen[..]);
+        // The rest keep their usual order after them.
+        let rest: Vec<String> = usual[1..usual.len() - 1].to_vec();
+        assert_eq!(now[2..], rest[..]);
+        // A template saved later comes at the end; unknown ids are ignored.
+        let mut with_gone = chosen.clone();
+        with_gone.insert(1, "deleted-template".into());
+        store.set_template_order(&with_gone).unwrap();
+        let p = store.create("P", "builtin-blank").unwrap();
+        let t = store.save_as_template(&p, "Mine", "").unwrap();
+        let now: Vec<String> = store.templates().into_iter().map(|t| t.id).collect();
+        assert_eq!(now.len(), usual.len() + 1);
+        assert_eq!(now[..2], chosen[..]);
+        assert_eq!(now.last(), Some(&t.id));
+        // The order file is not taken for a template.
+        assert!(!now.iter().any(|id| id == "order.txt"));
+        // Reset.
+        store.set_template_order(&[]).unwrap();
+        store.set_template_order(&[]).unwrap();
+        let now: Vec<String> = store.templates().into_iter().map(|t| t.id).collect();
+        assert_eq!(now[..usual.len()], usual[..]);
     }
 
     #[test]

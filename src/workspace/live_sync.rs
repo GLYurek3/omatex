@@ -13,9 +13,14 @@
 //! The first time (joining, or starting a session) the document wins: open
 //! buffers and files take its text, and files it does not have are added
 //! to it.
+//!
+//! The review (tracked changes and comments) goes along: each entry is a
+//! key of its own in the document, its position kept as anchors in the
+//! file's text, so it stays put whatever others type meanwhile. Ours go
+//! out after our text does; others' are taken after their text is in.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -28,6 +33,7 @@ use crate::collab::Cursor;
 use crate::editor::buffer::{Buffer, LiveHook, LiveUndo, Pos};
 use crate::editor::view::RemoteCaret;
 use crate::livedoc::{Anchor, LiveDoc, MAX_BLOB, MAX_TEXT};
+use crate::review::Entry;
 
 /// How often files on disk are looked at.
 const SCAN_EVERY: Duration = Duration::from_secs(1);
@@ -46,6 +52,66 @@ pub(super) struct LiveState {
     scanned: Option<Instant>,
     /// An update could not be applied (told once).
     warned: bool,
+    /// Review entries as the document has them from us (or we took them
+    /// from it), by key.
+    review_sent: HashMap<String, String>,
+    /// The review's change count when it was last sent.
+    review_gen: Option<u64>,
+}
+
+/// A review entry's key in the document: the file, a NUL, the entry's id.
+fn review_key(file: &str, id: &str) -> String {
+    format!("{file}\u{0}{id}")
+}
+
+/// The offset in units of the `chars`th character of `text`.
+fn units_at(text: &str, chars: usize) -> u32 {
+    text.chars().take(chars).map(|c| c.len_utf16() as u32).sum()
+}
+
+/// The character at an offset in units of `text`.
+fn chars_at(text: &str, units: u32) -> usize {
+    let mut u = 0;
+    for (i, c) in text.chars().enumerate() {
+        if u >= units {
+            return i;
+        }
+        u += c.len_utf16() as u32;
+    }
+    text.chars().count()
+}
+
+/// A review entry as the document keeps it: its two anchors and the entry
+/// (without its position).
+fn encode_entry(d: &LiveDoc, file: &str, text: &str, e: &Entry) -> Option<String> {
+    use data_encoding::BASE64;
+    let (s, t) = e.range();
+    // A range keeps text typed at its edges outside; a deletion keeps to
+    // the text before it.
+    let a = d.anchor_to(file, units_at(text, s), e.is_point())?;
+    let b = d.anchor_to(file, units_at(text, t), true)?;
+    Some(format!(
+        "{} {} {}",
+        BASE64.encode(&LiveDoc::encode_anchor(&a)),
+        BASE64.encode(&LiveDoc::encode_anchor(&b)),
+        e.wire()
+    ))
+}
+
+fn decode_entry(d: &LiveDoc, file: &str, text: &str, v: &str) -> Option<Entry> {
+    use data_encoding::BASE64;
+    let mut parts = v.splitn(3, ' ');
+    let (a, b, wire) = (parts.next()?, parts.next()?, parts.next()?);
+    let anchor = |s: &str| {
+        let bytes = BASE64.decode(s.as_bytes()).ok()?;
+        let a = LiveDoc::decode_anchor(&bytes)?;
+        d.resolve_in(file, &a).map(|u| chars_at(text, u))
+    };
+    let mut e = Entry::from_wire(wire)?;
+    let s = anchor(a)?;
+    let t = if e.is_point() { s } else { anchor(b)?.max(s) };
+    e.set_range(s, t);
+    Some(e)
 }
 
 /// Undo in a live session: steps and undo go through the shared document.
@@ -240,8 +306,12 @@ impl Workspace {
                 }
             }
             let touched = doc.borrow().take_touched();
-            if !touched.is_empty() {
+            if !touched.texts.is_empty() || !touched.blobs.is_empty() {
                 self.live_take_remote(ctx, &doc, &touched, current, others);
+            }
+            // After the text they belong to.
+            if !touched.review.is_empty() {
+                self.live_review_take(&doc, &touched.review);
             }
         }
 
@@ -259,8 +329,116 @@ impl Workspace {
         }
         if let Some(doc) = sh.live.doc.clone() {
             self.live_push_buffers(&doc);
+            self.live_review_publish(&doc);
             sh.live.flush();
         }
+    }
+
+    /// Send the review's entries that changed (after the text they are in).
+    fn live_review_publish(&mut self, doc: &Rc<RefCell<LiveDoc>>) {
+        if self.live.review_gen == Some(self.review_ui.generation) {
+            return;
+        }
+        self.live.review_gen = Some(self.review_ui.generation);
+        let mut d = doc.borrow_mut();
+        let mut want: HashMap<String, String> = HashMap::new();
+        let mut moved = false;
+        for (file, f) in self.review.files.iter_mut() {
+            let Some((text, _)) = d.text(file) else {
+                continue;
+            };
+            // A file that is not open: its ranges catch up with the text.
+            moved |= f.catch_up(&text);
+            for e in f.entries() {
+                if let Some(v) = encode_entry(&d, file, &text, &e) {
+                    want.insert(review_key(file, e.id()), v);
+                }
+            }
+        }
+        for (k, v) in &want {
+            if self.live.review_sent.get(k) != Some(v) {
+                d.review_set(k, v);
+                self.live.review_sent.insert(k.clone(), v.clone());
+            }
+        }
+        let gone: Vec<String> = self
+            .live
+            .review_sent
+            .keys()
+            .filter(|k| !want.contains_key(*k))
+            .cloned()
+            .collect();
+        for k in gone {
+            d.review_remove(&k);
+            self.live.review_sent.remove(&k);
+        }
+        drop(d);
+        if moved {
+            self.review_ui.touch();
+        }
+    }
+
+    /// Take others' review entries (added, changed or removed).
+    fn live_review_take(&mut self, doc: &Rc<RefCell<LiveDoc>>, keys: &BTreeSet<String>) {
+        let d = doc.borrow();
+        let mut changed = false;
+        for k in keys {
+            let Some((file, id)) = k.split_once('\u{0}') else {
+                continue;
+            };
+            if rel_of(file).is_none() {
+                continue;
+            }
+            let text = d.text(file).map(|(t, _)| t);
+            let value = d.review_get(k);
+            match (value, text) {
+                (Some(v), Some(text)) => {
+                    let Some(e) = decode_entry(&d, file, &text, &v).filter(|e| e.id() == id) else {
+                        continue;
+                    };
+                    let f = self.review.files.entry(file.to_string()).or_default();
+                    f.catch_up(&text);
+                    f.put(e);
+                    self.live.review_sent.insert(k.clone(), v);
+                    changed = true;
+                }
+                _ => {
+                    if let Some(f) = self.review.files.get_mut(file) {
+                        changed |= f.remove(id);
+                    }
+                    self.live.review_sent.remove(k);
+                }
+            }
+        }
+        drop(d);
+        if changed {
+            self.review_ui.touch();
+        }
+    }
+
+    /// Joining or starting: the session's review wins for the files it
+    /// shares; with none yet, ours goes in.
+    fn live_review_attach(&mut self, doc: &Rc<RefCell<LiveDoc>>) {
+        let (keys, shared) = {
+            let d = doc.borrow();
+            let shared: HashSet<String> = d.text_paths().into_iter().collect();
+            (d.review_keys(), shared)
+        };
+        if !keys.is_empty() {
+            for (file, f) in self.review.files.iter_mut() {
+                if shared.contains(file) {
+                    let ids: Vec<String> = f.entries().iter().map(|e| e.id().to_string()).collect();
+                    for id in ids {
+                        f.remove(&id);
+                    }
+                }
+            }
+            let keys: BTreeSet<String> = keys.into_iter().collect();
+            self.live_review_take(doc, &keys);
+            self.review_ui.touch();
+        }
+        self.live.review_gen = None;
+        self.live_review_publish(doc);
     }
 
     fn live_attach(&mut self, ctx: &egui::Context, doc: &Rc<RefCell<LiveDoc>>) {
@@ -277,7 +455,12 @@ impl Workspace {
                     continue;
                 };
                 if let Some(Doc::Text { buf, eol: e, .. }) = self.docs.get_mut(&rel) {
+                    let who = self.review_who.as_ref();
+                    let a = super::review_ui::seen(&mut self.review, &rel, buf, who);
                     buf.set_text(&body);
+                    if a | super::review_ui::seen(&mut self.review, &rel, buf, None) {
+                        self.review_ui.touch();
+                    }
                     *e = eol;
                     continue;
                 }
@@ -320,6 +503,7 @@ impl Workspace {
         self.live_push_buffers(doc);
         self.live_scan_disk(doc);
         self.live.scanned = Some(Instant::now());
+        self.live_review_attach(doc);
         if wrote {
             self.rescan();
             self.refresh_index();
@@ -482,7 +666,14 @@ impl Workspace {
                         ..
                     }) = self.docs.get_mut(&rel)
                     {
+                        // Others' edits move the review's ranges; ours
+                        // from before them are tracked first.
+                        let who = self.review_who.as_ref();
+                        let a = super::review_ui::seen(&mut self.review, &rel, buf, who);
                         buf.set_text(&body);
+                        if a | super::review_ui::seen(&mut self.review, &rel, buf, None) {
+                            self.review_ui.touch();
+                        }
                         *e = eol;
                         self.live.versions.insert(rel.clone(), buf.version());
                         if let Some(a) = others.get(&rel) {

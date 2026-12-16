@@ -50,11 +50,14 @@ fn char_units(c: char) -> u32 {
 pub struct Touched {
     pub texts: BTreeSet<String>,
     pub blobs: BTreeSet<String>,
+    /// Review entries (see [`LiveDoc::review_set`]).
+    pub review: BTreeSet<String>,
 }
 
 impl Touched {
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.texts.is_empty() && self.blobs.is_empty()
+        self.texts.is_empty() && self.blobs.is_empty() && self.review.is_empty()
     }
 }
 
@@ -70,6 +73,8 @@ pub struct LiveDoc {
     eols: MapRef,
     /// Path → bytes, for files that are not text.
     blobs: MapRef,
+    /// The review's tracked changes and comments: an entry per key.
+    review: MapRef,
     outbox: Arc<Mutex<Vec<Vec<u8>>>>,
     touched: Arc<Mutex<Touched>>,
     /// Undo per file, with the text it was made for (a file made anew gets
@@ -92,6 +97,7 @@ impl LiveDoc {
         let files = doc.get_or_insert_map("files");
         let eols = doc.get_or_insert_map("eols");
         let blobs = doc.get_or_insert_map("blobs");
+        let review = doc.get_or_insert_map("review");
         let outbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let touched: Arc<Mutex<Touched>> = Arc::default();
         let remote = Origin::from(REMOTE);
@@ -135,11 +141,29 @@ impl LiveDoc {
         files.observe_deep("omatex-files", touch(touched.clone(), true));
         eols.observe_deep("omatex-eols", touch(touched.clone(), true));
         blobs.observe_deep("omatex-blobs", touch(touched.clone(), false));
+        {
+            let touched = touched.clone();
+            let remote = remote.clone();
+            review.observe_deep("omatex-review", move |txn, events| {
+                if txn.origin() != Some(&remote) {
+                    return;
+                }
+                let mut t = touched.lock().unwrap();
+                for e in events.iter() {
+                    if let Event::Map(m) = e {
+                        for k in m.keys(txn).keys() {
+                            t.review.insert(k.to_string());
+                        }
+                    }
+                }
+            });
+        }
         LiveDoc {
             doc,
             files,
             eols,
             blobs,
+            review,
             outbox,
             touched,
             undo: HashMap::new(),
@@ -340,7 +364,49 @@ impl LiveDoc {
         self.text(path).map(|(t, _)| t)
     }
 
+    // ------------------------------------------------------------ review
+
+    /// Every review entry's key.
+    pub fn review_keys(&self) -> Vec<String> {
+        let txn = self.doc.transact();
+        let mut v: Vec<String> = self.review.keys(&txn).map(str::to_string).collect();
+        v.sort();
+        v
+    }
+
+    pub fn review_get(&self, key: &str) -> Option<String> {
+        match self.review.get(&self.doc.transact(), key) {
+            Some(Out::Any(Any::String(s))) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Set a review entry (made here). Returns whether it changed.
+    pub fn review_set(&mut self, key: &str, value: &str) -> bool {
+        if self.review_get(key).as_deref() == Some(value) {
+            return false;
+        }
+        let mut txn = self.doc.transact_mut();
+        self.review.insert(&mut txn, key, Any::from(value));
+        true
+    }
+
+    pub fn review_remove(&mut self, key: &str) -> bool {
+        let mut txn = self.doc.transact_mut();
+        self.review.remove(&mut txn, key).is_some()
+    }
+
     // ------------------------------------------------------------ anchors
+
+    /// An anchor at `offset` (in units) in `path` that keeps to the text
+    /// before it (`before`) or after it, when text is typed right there.
+    pub fn anchor_to(&self, path: &str, offset: u32, before: bool) -> Option<Anchor> {
+        let txn = self.doc.transact();
+        let t = self.text_ref(&txn, path)?;
+        let len = t.len(&txn);
+        let assoc = if before { Assoc::Before } else { Assoc::After };
+        t.sticky_index(&txn, offset.min(len), assoc).map(Anchor)
+    }
 
     /// An anchor at `offset` (in units) in `path`.
     pub fn anchor(&self, path: &str, offset: u32) -> Option<Anchor> {
@@ -468,6 +534,43 @@ mod tests {
             v.splice(at..at + e.del as usize, e.ins.encode_utf16());
         }
         String::from_utf16(&v).unwrap()
+    }
+
+    #[test]
+    fn review_entries_travel_and_anchors_keep_their_side() {
+        let (mut a, mut b) = pair(&[("main.tex", "abc def")]);
+        assert!(a.review_set("main.tex\0x1", "one"));
+        assert!(!a.review_set("main.tex\0x1", "one"));
+        sync(&a, &b);
+        assert_eq!(
+            b.take_touched().review,
+            BTreeSet::from(["main.tex\0x1".to_string()])
+        );
+        assert_eq!(b.review_keys(), ["main.tex\0x1"]);
+        assert_eq!(b.review_get("main.tex\0x1").as_deref(), Some("one"));
+        // Anchors around "def" (4..7): typing at either edge stays outside.
+        let s = a.anchor_to("main.tex", 4, false).unwrap();
+        let e = a.anchor_to("main.tex", 7, true).unwrap();
+        let p = a.anchor_to("main.tex", 4, true).unwrap();
+        let (s, e, p) = (
+            LiveDoc::decode_anchor(&LiveDoc::encode_anchor(&s)).unwrap(),
+            LiveDoc::decode_anchor(&LiveDoc::encode_anchor(&e)).unwrap(),
+            LiveDoc::decode_anchor(&LiveDoc::encode_anchor(&p)).unwrap(),
+        );
+        // Two edits (one would replace "def" as a whole).
+        b.set_text("main.tex", "abc XYdef", true);
+        b.set_text("main.tex", "abc XYdefZ", true);
+        sync(&b, &a);
+        assert_eq!(a.resolve_in("main.tex", &s), Some(6));
+        assert_eq!(a.resolve_in("main.tex", &e), Some(9));
+        // A point that keeps to the text before it stays left of "XY".
+        assert_eq!(a.resolve_in("main.tex", &p), Some(4));
+        // Removal travels too.
+        assert!(b.review_remove("main.tex\0x1"));
+        sync(&b, &a);
+        assert!(a.take_touched().review.contains("main.tex\0x1"));
+        assert!(a.review_get("main.tex\0x1").is_none());
+        assert!(a.review_keys().is_empty());
     }
 
     #[test]

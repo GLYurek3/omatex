@@ -150,6 +150,9 @@ pub enum Effect {
     ScrollLines(i64),
     /// `:Refs`: open the reference manager.
     References,
+    /// `:review [comment|track|editing|reviewing|viewing]`: the review
+    /// panel (alone: show or hide it).
+    Review(String),
     /// A reference from the library was cited by completion: copy it into
     /// the project's bibliography.
     CiteFromLibrary(String),
@@ -5130,6 +5133,9 @@ impl Vim {
             "layout" | "Layout" => self
                 .effects
                 .push(Effect::Layout(arg_nobang.trim().to_string())),
+            "review" | "Review" => self
+                .effects
+                .push(Effect::Review(arg_nobang.trim().to_string())),
             "make" | "compile" | "Make" | "latex" | "VimtexCompile" => {
                 self.effects.push(Effect::Compile)
             }
@@ -6326,6 +6332,11 @@ mod tests {
             vec![Effect::Layout("pdf".into())]
         );
         assert_eq!(t.keys(":layout<CR>"), vec![Effect::Layout(String::new())]);
+        assert_eq!(t.keys(":review<CR>"), vec![Effect::Review(String::new())]);
+        assert_eq!(
+            t.keys(":Review comment<CR>"),
+            vec![Effect::Review("comment".into())]
+        );
     }
 
     #[test]

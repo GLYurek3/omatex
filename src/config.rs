@@ -196,6 +196,8 @@ pub struct Settings {
     pub vim_mode: bool,
     /// Tab after a macro's trigger expands it.
     pub tab_macros: bool,
+    /// The file outline under the file tree is open.
+    pub outline_open: bool,
     /// The name others see in live sessions; empty uses git's name.
     pub your_name: String,
     /// Which relay live sessions use.
@@ -242,6 +244,7 @@ impl Default for Settings {
             cite_from_library: true,
             vim_mode: true,
             tab_macros: true,
+            outline_open: true,
             your_name: String::new(),
             relay: RelayChoice::Public,
             relay_url: String::new(),

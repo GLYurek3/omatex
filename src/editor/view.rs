@@ -63,6 +63,35 @@ pub struct EditorView {
     row_h: f32,
     /// Others' cursors (live session), drawn with the text.
     pub remote: Vec<RemoteCaret>,
+    /// Tracked changes and comments, drawn with the text.
+    pub review: Vec<ReviewMark>,
+    /// The top of the text area, as of the last frame.
+    top: f32,
+}
+
+/// What a review mark shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewKind {
+    /// Tracked inserted text: tinted and underlined in its author's colour.
+    Insert,
+    /// Tracked deleted text: a marker where it was, the text on hover.
+    Delete,
+    /// Commented text: highlighted.
+    Comment,
+}
+
+/// A tracked change or comment, drawn with the text.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReviewMark {
+    pub start: Pos,
+    /// End (exclusive); the same as `start` for a deletion.
+    pub end: Pos,
+    pub kind: ReviewKind,
+    pub color: Color32,
+    /// The cursor is in it (its entry in the review panel is open).
+    pub focused: bool,
+    /// Shown on hover (deletions: the deleted text).
+    pub tip: String,
 }
 
 /// Someone else's cursor in a live session.
@@ -104,7 +133,16 @@ impl EditorView {
             mouse_blocked: false,
             row_h: 0.0,
             remote: Vec::new(),
+            review: Vec::new(),
+            top: 0.0,
         }
+    }
+
+    /// Where the row holding `p` starts on screen (its top), as of the last
+    /// frame drawn; None before the first.
+    pub fn screen_y(&self, p: Pos) -> Option<f32> {
+        self.wrap.as_ref()?;
+        Some(self.top + self.row_of(p) as f32 * self.row_h - self.scroll_y)
     }
 
     #[cfg(test)]
@@ -441,6 +479,7 @@ impl EditorView {
         // Turning Vim on or off changes the mode.
         vim.settle(buf);
         let rect = ui.available_rect_before_wrap();
+        self.top = rect.top();
         let resp = ui.interact(rect, self.id, Sense::click_and_drag());
         ui.allocate_rect(rect, Sense::hover());
         // Clicking a toolbar button or the PDF clears focus; when no other
@@ -856,6 +895,44 @@ impl EditorView {
             let gy = y + (row_h - galley.size().y.max(1.0)) * 0.5;
             let is_last_seg = e == buf.line_len(line);
 
+            // Tracked insertions and comments: a tint under the text.
+            let span = |m: &ReviewMark| -> Option<(f32, f32)> {
+                if line < m.start.line || line > m.end.line {
+                    return None;
+                }
+                let a = if line == m.start.line {
+                    m.start.col.max(s)
+                } else {
+                    s
+                };
+                let b = if line == m.end.line {
+                    m.end.col.min(e)
+                } else {
+                    e + usize::from(is_last_seg)
+                };
+                if a >= b {
+                    return None;
+                }
+                let x0 = text_x0 + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
+                let x_end = text_x0 + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
+                Some((x0, if b > e { x_end + char_w * 0.5 } else { x_end }))
+            };
+            for m in &self.review {
+                if m.kind == ReviewKind::Delete {
+                    continue;
+                }
+                let Some((x0, x1)) = span(m) else { continue };
+                let (color, a) = match (m.kind, m.focused) {
+                    (ReviewKind::Comment, f) => (c.warning, if f { 0.38 } else { 0.18 }),
+                    (_, f) => (m.color, if f { 0.34 } else { 0.16 }),
+                };
+                painter.rect_filled(
+                    Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + row_h)),
+                    0.0,
+                    color.gamma_multiply(a),
+                );
+            }
+
             // Search matches
             if let Some(re) = &search_re {
                 let text = buf.line_string(line);
@@ -946,6 +1023,77 @@ impl EditorView {
             }
 
             painter.galley(egui::pos2(text_x0, gy), galley.clone(), c.fg);
+
+            // Tracked insertions are underlined; deletions get a marker
+            // where the text was, and show it on hover.
+            for m in &self.review {
+                match m.kind {
+                    ReviewKind::Insert => {
+                        if let Some((x0, x1)) = span(m) {
+                            painter.line_segment(
+                                [
+                                    egui::pos2(x0, y + row_h - 1.5),
+                                    egui::pos2(x1, y + row_h - 1.5),
+                                ],
+                                Stroke::new(if m.focused { 2.0 } else { 1.2 }, m.color),
+                            );
+                        }
+                    }
+                    ReviewKind::Delete => {
+                        let p = m.start;
+                        let here = p.line == line
+                            && p.col >= s
+                            && (p.col < e || (is_last_seg && p.col >= e));
+                        if !here {
+                            continue;
+                        }
+                        let x = text_x0 + Self::x_of(&galley, (p.col - s).min(e - s));
+                        let w = if m.focused { 2.5 } else { 1.5 };
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                egui::pos2(x - w * 0.5, y + 1.0),
+                                egui::vec2(w, row_h - 2.0),
+                            ),
+                            0.0,
+                            m.color,
+                        );
+                        // A flag on top, so it does not look like the
+                        // mouse's I-beam.
+                        let t = (row_h * 0.26).clamp(3.5, 7.0);
+                        painter.add(egui::Shape::convex_polygon(
+                            vec![
+                                egui::pos2(x - t, y + 1.0),
+                                egui::pos2(x + t, y + 1.0),
+                                egui::pos2(x, y + 1.0 + t * 1.2),
+                            ],
+                            m.color,
+                            Stroke::NONE,
+                        ));
+                        let hit = Rect::from_min_max(
+                            egui::pos2(x - t - 1.0, y),
+                            egui::pos2(x + t + 1.0, y + row_h),
+                        );
+                        if !m.tip.is_empty() && ui.rect_contains_pointer(hit) {
+                            egui::Tooltip::always_open(
+                                ui.ctx().clone(),
+                                ui.layer_id(),
+                                self.id.with(("review-del", p.line, p.col)),
+                                egui::PopupAnchor::Pointer,
+                            )
+                            .show(|ui| {
+                                ui.label(egui::RichText::new("Deleted").small().color(c.dim));
+                                ui.label(
+                                    egui::RichText::new(&m.tip)
+                                        .monospace()
+                                        .strikethrough()
+                                        .color(m.color),
+                                );
+                            });
+                        }
+                    }
+                    ReviewKind::Comment => {}
+                }
+            }
 
             // Misspelled words: a wavy underline. The word being typed is
             // left alone until the cursor leaves it.
