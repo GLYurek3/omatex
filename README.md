@@ -2,6 +2,8 @@
 
 An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), written in Rust.
 
+![A project in OmaTeX: the file tree, the Vim editor on the left and the compiled PDF on the right. Show in PDF has highlighted the equation under the cursor.](docs/screenshots/editor.png)
+
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
 - **Import from zip**: bring in a project from Overleaf or anywhere else with **Import**, or drop `.zip` files onto the home screen.
 - **Working with others, no server needed**: send your changes as one file by any route you like (email, chat, a USB stick). The others merge it, settling any clashes line by line. Or start a **live session**: others join with an invite code you approve, over an encrypted peer-to-peer connection.
@@ -10,6 +12,29 @@ An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), writ
 - **Spell checking** in English: misspelled words get a red underline; right-click one (or `z=`) for suggestions. Commands, math, labels, citations and file names are not checked.
 - **History in git**: every project is a git repository. Changes are committed automatically every minute (you can change this), plus snapshots before risky operations. You can browse diffs, restore a version or download any version.
 - **Follows Omarchy live**: colours from the current theme (made with Lumon in mind), the Omarchy monospace font, text size and corner rounding. Switching themes restyles the open window immediately.
+
+## Screenshots
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/home.png" alt="The project list with tags, a pinned project and quick actions"></td>
+<td width="50%"><img src="docs/screenshots/history.png" alt="History: versions by day with a tag and a branch, and the diff of one version"></td>
+</tr>
+<tr>
+<td><b>Home screen.</b> Projects with tags, pinning, search and quick actions.</td>
+<td><b>History.</b> Every version, its diff, and restore, download, tag or branch.</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/references.png" alt="The reference manager showing a project's references and the BibTeX of one"></td>
+<td><img src="docs/screenshots/live-editing.png" alt="Two windows in a live session, each showing the other person's cursor and selection with their name"></td>
+</tr>
+<tr>
+<td><b>References.</b> A library shared by all projects; cite from it at the cursor.</td>
+<td><b>Live session.</b> Two people editing one file, each seeing the other's cursor.</td>
+</tr>
+</table>
+
+The screenshots use the Lumon theme and a made-up project.
 
 ## Install
 
@@ -162,6 +187,8 @@ Change files are checked before anything is merged: git verifies every object, a
 
 A live session connects OmaTeX windows over the internet, still without a server of your own.
 
+![The host's session window: the invite code, Sam Rivera asking to join with Allow and Deny, and on the right Sam's window waiting to be let in](docs/screenshots/live-join.png)
+
 1. **Host**: open the project, then **⇅ Share → Start live session…**. A window shows an **invite code**; **Copy code** and send it to the people you want (up to about five).
 2. **Join**: **⇅ Join live session** on the home screen (or **⇅ Share → Join a live session…**), then paste the code. The host sees who is asking, with the first letters of their key, and presses **Allow** or **Deny**. A wrong or old code is refused without bothering the host.
 3. **In the session**: the person who joins gets the project with its full history. If they already have it, their own work is first saved as a version (`Snapshot before joining … live session`, in History), then their copy takes the session's text. The **●** button in the top bar shows the session window: who is in it, **Remove** (host) and **End session** / **Leave session**.
@@ -192,6 +219,8 @@ Online lookups send only the identifier, to doi.org (Crossref and DataCite), arX
 ## Completion and brackets
 
 In insert mode, suggestions pop up by themselves as you type, and **Tab** and **Shift+Tab** move through them:
+
+![Typing \cite{s suggests a reference from the library that the project does not have yet](docs/screenshots/cite-completion.png)
 
 | You type | The menu offers |
 |---|---|
