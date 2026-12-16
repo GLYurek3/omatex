@@ -23,7 +23,9 @@ use crate::share_view::{self, MergeAction};
 use crate::theme::Colors;
 use crate::util;
 
+mod bars;
 mod chat_ui;
+mod history_ui;
 mod live_sync;
 mod review_ui;
 
@@ -165,6 +167,10 @@ struct History {
     error: Option<String>,
     refs: Refs,
     refs_rx: Option<Receiver<Result<Refs, String>>>,
+    /// Only versions someone named (not the automatic ones).
+    named_only: bool,
+    /// The changed file whose diff is shown (all when `None`).
+    file: Option<String>,
 }
 
 /// A version's patch and signature.
@@ -231,6 +237,8 @@ pub struct Workspace {
     has_zenity: bool,
     /// The reference manager window is open.
     refs_open: bool,
+    /// The file tree (and outline) is shown.
+    tree_open: bool,
     /// The project's bibliography as the reference manager shows it, and
     /// when it was read.
     refs_bib: Option<(Instant, ProjectBib)>,
@@ -435,6 +443,7 @@ impl Workspace {
             stats_at: None,
             has_zenity: Path::new("/usr/bin/zenity").exists(),
             refs_open: false,
+            tree_open: true,
             refs_bib: None,
             index_library: None,
             share_rx: None,
@@ -1025,6 +1034,7 @@ impl Workspace {
         let dir = self.files.clone();
         let (tx, rx) = channel();
         self.history.selected = Some(hash.clone());
+        self.history.file = None;
         let sign = git::signing();
         std::thread::spawn(move || {
             let r = git::show(&dir, &hash);
@@ -1670,418 +1680,7 @@ impl Workspace {
 
         // ---------------------------------------------------------------- top bar
         egui::Panel::top("ws-top").frame(bar_frame).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                // A narrow window (e.g. beside the PDF window) gets icon-only
-                // buttons so the bar does not overlap itself.
-                let compact = ui.available_width() < 900.0;
-                let pick =
-                    |full: &'static str, short: &'static str| if compact { short } else { full };
-                if ui
-                    .button(pick("⏴ Projects", "⏴"))
-                    .on_hover_text("Back to all projects (:q)")
-                    .clicked()
-                {
-                    action = WsAction::Home;
-                }
-                ui.separator();
-                let name = RichText::new(&self.project.meta.name).strong().color(c.fg);
-                let name_w = if compact { 140.0 } else { 320.0 };
-                let name_resp = ui
-                    .scope(|ui| {
-                        ui.set_max_width(name_w);
-                        ui.add(
-                            egui::Label::new(name)
-                                .sense(egui::Sense::click())
-                                .truncate(),
-                        )
-                    })
-                    .inner;
-                if name_resp
-                    .on_hover_text(format!("{}\nClick to rename", self.project.meta.name))
-                    .clicked()
-                {
-                    self.modal = Some(Modal::RenameProject {
-                        name: self.project.meta.name.clone(),
-                    });
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("⚙").on_hover_text("Settings").clicked() {
-                        *sh.show_settings = !*sh.show_settings;
-                    }
-                    ui.menu_button(pick("⇅ Share", "⇅"), |ui| {
-                        ui.label(RichText::new("Download").small().color(c.dim));
-                        if ui.button("Source (.zip)").clicked() {
-                            self.export_zip(sh);
-                            ui.close();
-                        }
-                        if ui.button("PDF").clicked() {
-                            self.export_pdf(sh);
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Work with others").small().color(c.dim));
-                        if ui
-                            .button("Send changes as a file…")
-                            .on_hover_text(
-                                "Save this project's versions to a change file in Downloads.\nSend it any way you like; the others get it with Get changes.",
-                            )
-                            .clicked()
-                        {
-                            self.send_changes(sh);
-                            ui.close();
-                        }
-                        if ui
-                            .button("Get changes from a file…")
-                            .on_hover_text(
-                                "Merge a change file someone sent you.\nYou can also drop it onto the window.",
-                            )
-                            .clicked()
-                        {
-                            self.get_changes(sh, None);
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Live session").small().color(c.dim));
-                        if sh.live.is_for(&self.project.id) {
-                            if ui.button("Show live session").clicked() {
-                                sh.live.window = true;
-                                ui.close();
-                            }
-                        } else if sh.live.active() {
-                            ui.add_enabled(false, egui::Button::new("Start live session…"))
-                                .on_disabled_hover_text("You are in another live session");
-                        } else {
-                            if ui
-                                .button("Start live session…")
-                                .on_hover_text(
-                                    "Get an invite code for this project.\nYou choose who comes in; they get a copy of the project.",
-                                )
-                                .clicked()
-                            {
-                                let (id, name) =
-                                    (self.project.id.clone(), self.project.meta.name.clone());
-                                let doc = self.live_doc_now();
-                                if let Err(e) =
-                                    sh.live.host_session(&ctx, sh.settings, &id, &name, doc)
-                                {
-                                    sh.toasts.error(e);
-                                }
-                                ui.close();
-                            }
-                            if ui
-                                .button("Join a live session…")
-                                .on_hover_text("Join with an invite code someone sent you")
-                                .clicked()
-                            {
-                                sh.live.join = Some(Default::default());
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        if ui.button("Save as template…").clicked() {
-                            self.modal = Some(Modal::SaveTemplate {
-                                name: self.project.meta.name.clone(),
-                                desc: String::new(),
-                            });
-                            ui.close();
-                        }
-                        if ui.button("Open project folder").clicked() {
-                            util::open_external(&self.files);
-                            ui.close();
-                        }
-                    })
-                    .response
-                    .on_hover_text("Download the source or the PDF, work with others");
-                    if sh.live.active() {
-                        let n = sh.live.peers.len().max(1);
-                        let waiting = !sh.live.knocks.is_empty();
-                        let text = RichText::new(if compact {
-                            "●".to_string()
-                        } else {
-                            format!("● Live ({n})")
-                        })
-                        .color(if waiting { c.warning } else { c.success });
-                        let tip = if waiting {
-                            "Someone is asking to join"
-                        } else {
-                            "The live session: invite code and who is in it"
-                        };
-                        if ui.button(text).on_hover_text(tip).clicked() {
-                            sh.live.window = !sh.live.window;
-                        }
-                    }
-                    ui.menu_button("◫", |ui| {
-                        ui.label(RichText::new("Layout").small().color(c.dim));
-                        for l in Layout::ALL {
-                            if ui
-                                .selectable_label(layout == l, l.label())
-                                .on_hover_text(l.hint())
-                                .clicked()
-                            {
-                                want_layout = Some(l);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new(":layout split · editor · pdf · window")
-                                .small()
-                                .color(c.faint),
-                        );
-                    })
-                    .response
-                    .on_hover_text(format!("Layout: {}", layout.label()));
-                    // Editor only and PDF only swap with one click.
-                    if let Some(other) = layout.swap() {
-                        let text = if compact {
-                            "⇄".to_string()
-                        } else {
-                            format!("⇄ {}", other.label())
-                        };
-                        if ui
-                            .button(text)
-                            .on_hover_text(format!(
-                                "Switch to {} (:layout {})",
-                                other.label(),
-                                other.short()
-                            ))
-                            .clicked()
-                        {
-                            want_layout = Some(other);
-                        }
-                    }
-                    if ui
-                        .selectable_label(self.refs_open, pick("📖 References", "📖"))
-                        .on_hover_text("Cite and manage references (Ctrl+Shift+R, :Refs)")
-                        .clicked()
-                    {
-                        if self.refs_open {
-                            self.close_refs();
-                        } else {
-                            self.open_refs(sh);
-                        }
-                    }
-                    // Chat, with what came while it was closed.
-                    let unread = self.chat_ui.unread;
-                    let mut text = pick("💭 Chat", "💭").to_string();
-                    if unread > 0 {
-                        text.push_str(&format!(" {unread}"));
-                    }
-                    let mut rt = RichText::new(text);
-                    if unread > 0 {
-                        rt = rt.color(c.accent).strong();
-                    }
-                    if ui
-                        .selectable_label(self.chat_ui.open, rt)
-                        .on_hover_text(if unread > 0 {
-                            format!("Chat: {unread} new (:chat)")
-                        } else {
-                            "Chat with the others in a live session (:chat)".to_string()
-                        })
-                        .clicked()
-                    {
-                        self.chat_toggle();
-                    }
-                    // Review: the panel with tracked changes and comments.
-                    let (changes, threads) = self.review_counts();
-                    let n = changes + threads;
-                    let mut text = pick("💬 Review", "💬").to_string();
-                    if n > 0 {
-                        text.push_str(&format!(" {n}"));
-                    }
-                    let keys = if sh.settings.vim_mode { ":review" } else { "Ctrl+J" };
-                    if ui
-                        .selectable_label(self.review_ui.open, text)
-                        .on_hover_text(format!(
-                            "Review: tracked changes and comments ({keys})\n{changes} changes · {threads} open comments"
-                        ))
-                        .clicked()
-                    {
-                        self.review_ui.open = !self.review_ui.open;
-                    }
-                    // The mode, as Overleaf's Editing / Reviewing / Viewing switch.
-                    let mode = self.review.mode;
-                    let (icon, color) = match mode {
-                        crate::review::Mode::Editing => ("✏", c.fg),
-                        crate::review::Mode::Reviewing => ("📝", c.success),
-                        crate::review::Mode::Viewing => ("👁", c.warning),
-                    };
-                    let text = if compact {
-                        format!("{icon} ⏷")
-                    } else {
-                        format!("{icon} {} ⏷", mode.label())
-                    };
-                    ui.menu_button(RichText::new(text).color(color), |ui| {
-                        for m in crate::review::Mode::ALL {
-                            let keys = match m {
-                                crate::review::Mode::Reviewing => "  Ctrl+Shift+A",
-                                _ => "",
-                            };
-                            let r = ui.selectable_label(
-                                mode == m,
-                                RichText::new(m.label()).strong(),
-                            );
-                            ui.label(
-                                RichText::new(format!("{}{keys}", m.hint()))
-                                    .small()
-                                    .color(c.dim),
-                            );
-                            ui.add_space(4.0);
-                            if r.clicked() {
-                                self.review_set_mode(sh, m);
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(
-                            RichText::new(":review editing · reviewing · viewing")
-                                .small()
-                                .color(c.faint),
-                        );
-                    })
-                    .response
-                    .on_hover_text(format!(
-                        "{}: {}\nEditing, Reviewing (track changes) or Viewing",
-                        mode.label(),
-                        mode.hint()
-                    ));
-                    let hist = ui
-                        .selectable_label(
-                            self.right == RightPane::History,
-                            pick("🕓 History", "🕓"),
-                        )
-                        .on_hover_text("Version history");
-                    if hist.clicked() {
-                        self.right = if self.right == RightPane::History {
-                            RightPane::Pdf
-                        } else {
-                            RightPane::History
-                        };
-                        if self.right == RightPane::History {
-                            self.load_history();
-                        }
-                    }
-                    if ui
-                        .button(pick("✔ Commit", "✔"))
-                        .on_hover_text("Record a named version now")
-                        .clicked()
-                    {
-                        self.modal = Some(Modal::Commit {
-                            message: String::new(),
-                        });
-                    }
-                    ui.separator();
-                    // Log button with counts
-                    let (errs, warns) = self
-                        .last_result
-                        .as_ref()
-                        .map(|r| (r.count(Level::Error), r.count(Level::Warning)))
-                        .unwrap_or((0, 0));
-                    let log_text = if errs > 0 {
-                        RichText::new(format!("✖ {errs}  ⚠ {warns}")).color(c.error)
-                    } else if warns > 0 {
-                        RichText::new(format!("⚠ {warns}")).color(c.warning)
-                    } else {
-                        RichText::new("Logs").color(c.fg)
-                    };
-                    if ui
-                        .selectable_label(self.show_log, log_text)
-                        .on_hover_text("Errors, warnings and the raw log")
-                        .clicked()
-                    {
-                        self.show_log = !self.show_log;
-                    }
-                    let engine = self.project.meta.engine;
-                    let menu = ui.menu_button("▾", |ui| {
-                        if ui
-                            .checkbox(&mut sh.settings.auto_compile, "Auto compile")
-                            .changed()
-                        {
-                            sh.settings_changed = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                self.current.as_deref().is_some_and(is_tex_source),
-                                egui::Button::new("Format document").shortcut_text("Ctrl+Shift+F"),
-                            )
-                            .on_disabled_hover_text("Open a .tex file to format it")
-                            .clicked()
-                        {
-                            self.format_current(sh, true);
-                            ui.close();
-                        }
-                        if ui.button("Recompile from scratch").clicked() {
-                            self.recompile_from_scratch();
-                            ui.close();
-                        }
-                        if self.compile_rx.is_some() && ui.button("Stop compilation").clicked() {
-                            self.compile_stop.stop();
-                            ui.close();
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Engine").small().color(c.dim));
-                        for e in Engine::ALL {
-                            if ui
-                                .selectable_label(self.project.meta.engine == e, e.label())
-                                .clicked()
-                            {
-                                if self.project.meta.engine != e {
-                                    self.project.meta.engine = e;
-                                    let _ = self.project.save_meta();
-                                    self.start_compile();
-                                }
-                                ui.close();
-                            }
-                        }
-                        ui.separator();
-                        ui.label(RichText::new("Main document").small().color(c.dim));
-                        let mut files = Vec::new();
-                        all_files(&self.tree, &mut files);
-                        for f in files
-                            .iter()
-                            .filter(|f| f.extension().is_some_and(|e| e == "tex"))
-                        {
-                            let s = f.to_string_lossy().into_owned();
-                            if ui
-                                .selectable_label(self.project.meta.main_file == s, &s)
-                                .clicked()
-                            {
-                                self.project.meta.main_file = s;
-                                let _ = self.project.save_meta();
-                                self.pdf.clear();
-                                self.start_compile();
-                                ui.close();
-                            }
-                        }
-                    });
-                    menu.response.on_hover_text(format!(
-                        "Engine ({}), main document, formatting",
-                        engine.label()
-                    ));
-                    let compiling = self.compile_rx.is_some();
-                    let label = if compiling {
-                        format!(
-                            "{}{:.0}s",
-                            pick("⟳ Compiling… ", "⟳ "),
-                            self.compile_started.elapsed().as_secs_f32()
-                        )
-                    } else {
-                        pick("▶ Recompile", "▶").to_string()
-                    };
-                    let btn = egui::Button::new(RichText::new(label).color(c.on_accent).strong())
-                        .fill(c.accent);
-                    if ui
-                        .add(btn)
-                        .on_hover_text(format!(
-                            "Compile with {} (Ctrl+Enter · :w compiles too)",
-                            engine.label()
-                        ))
-                        .clicked()
-                    {
-                        self.recompile_clicked();
-                    }
-                });
-            });
+            self.top_bar(ui, sh, &ctx, &c, layout, &mut action, &mut want_layout);
         });
 
         // ---------------------------------------------------------------- status line
@@ -2113,8 +1712,19 @@ impl Workspace {
                 });
         }
 
+        // ---------------------------------------------------------------- rail
+        egui::Panel::left("ws-rail")
+            .resizable(false)
+            .exact_size(42.0)
+            .frame(
+                egui::Frame::new()
+                    .fill(c.deep)
+                    .inner_margin(egui::Margin::symmetric(0, 8)),
+            )
+            .show(ui, |ui| self.rail(ui, sh, &c, layout, &mut want_layout));
+
         // ---------------------------------------------------------------- tree
-        if !pdf_only {
+        if !pdf_only && self.tree_open {
             egui::Panel::left("ws-tree")
                 .resizable(true)
                 .default_size(220.0)
@@ -2182,7 +1792,7 @@ impl Workspace {
                 )
                 .show(ui, |ui| match self.right {
                     RightPane::Pdf => {
-                        if let Some(l) = self.pdf_pane(ui, &ctx, &c, layout) {
+                        if let Some(l) = self.pdf_pane(ui, sh, &ctx, &c, layout) {
                             want_layout = Some(l);
                         }
                     }
@@ -2199,7 +1809,7 @@ impl Workspace {
                 .frame(egui::Frame::new().fill(c.deep))
                 .show(ui, |ui| match self.right {
                     RightPane::Pdf => {
-                        if let Some(l) = self.pdf_pane(ui, &ctx, &c, layout) {
+                        if let Some(l) = self.pdf_pane(ui, sh, &ctx, &c, layout) {
                             want_layout = Some(l);
                         }
                     }
@@ -2432,7 +2042,7 @@ impl Workspace {
                     }
                     let ctx = ui.ctx().clone();
                     ui.painter().rect_filled(ui.max_rect(), 0.0, c.deep);
-                    self.pdf_pane(ui, &ctx, &c, Layout::PdfWindow)
+                    self.pdf_pane(ui, sh, &ctx, &c, Layout::PdfWindow)
                 },
             );
             if req.is_some() {
@@ -2550,8 +2160,8 @@ impl Workspace {
         };
         let row = ui.scope(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add(text("│  ".into(), c.faint));
             let Some(s) = self.stats else {
+                ui.add(text("│  ".into(), c.faint));
                 ui.add(text("no main document to count".into(), c.dim));
                 return;
             };
@@ -2561,7 +2171,28 @@ impl Workspace {
                 ("Math inline", s.math_inline),
                 ("Math display", s.math_display),
             ];
-            for (k, (name, n)) in items.into_iter().enumerate() {
+            // As many counters as fit, from the left: a narrow window keeps
+            // the word count and drops the rest.
+            let font = egui::TextStyle::Monospace.resolve(ui.style());
+            let width = |t: &str| {
+                ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), c.fg).size().x)
+            };
+            let mut room = ui.available_width() - width("│  ");
+            let mut shown = 0;
+            for (k, (name, n)) in items.iter().enumerate() {
+                let sep = if k > 0 { "  ·  " } else { "" };
+                let w = width(&format!("{sep}{name} {}", thousands(*n)));
+                if w > room {
+                    break;
+                }
+                room -= w;
+                shown += 1;
+            }
+            if shown == 0 {
+                return;
+            }
+            ui.add(text("│  ".into(), c.faint));
+            for (k, (name, n)) in items.into_iter().take(shown).enumerate() {
                 if k > 0 {
                     ui.add(text("  ·  ".into(), c.faint));
                 }
@@ -2610,63 +2241,12 @@ impl Workspace {
             Mode::VisualBlock => ("V-BLOCK", c.syn_command),
             Mode::Command => ("COMMAND", c.warning),
         };
-        ui.horizontal_centered(|ui| {
+        // The right-hand part (cursor, last version, compile time) is laid out
+        // first, so the left-hand part gets only the room that is left and
+        // never runs into it.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 10.0;
-            // A solid badge (a disabled button would be drawn faded).
-            if !label.is_empty() {
-                egui::Frame::new()
-                    .fill(color)
-                    .inner_margin(egui::Margin::symmetric(10, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(label)
-                                .strong()
-                                .monospace()
-                                .color(crate::theme::Palette::on(color)),
-                        );
-                    });
-            }
-            if mode == Mode::Command {
-                let prefix = match self.vim.cmd_kind() {
-                    _ if plain => "Find: ",
-                    crate::editor::vim::CmdKind::Ex => ":",
-                    crate::editor::vim::CmdKind::SearchFwd => "/",
-                    crate::editor::vim::CmdKind::SearchBack => "?",
-                };
-                ui.label(
-                    RichText::new(format!("{prefix}{}▏", self.vim.cmdline))
-                        .monospace()
-                        .color(c.fg),
-                );
-            } else {
-                if let Some(cur) = &self.current {
-                    let dirty =
-                        matches!(self.docs.get(cur), Some(Doc::Text { buf, .. }) if buf.is_dirty());
-                    let main = cur.to_string_lossy() == self.project.meta.main_file;
-                    ui.label(
-                        RichText::new(format!(
-                            "{}{}{}",
-                            cur.display(),
-                            if dirty { " [+]" } else { "" },
-                            if main { "  (main)" } else { "" }
-                        ))
-                        .monospace()
-                        .color(c.fg),
-                    );
-                }
-                if show_stats {
-                    self.stats_inline(ui, c);
-                }
-                if let Some((msg, err)) = self.vim.message() {
-                    ui.label(RichText::new(msg).monospace().color(if err {
-                        c.error
-                    } else {
-                        c.dim
-                    }));
-                }
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.add_space(8.0);
+            ui.add_space(8.0);
                 if let Some(Doc::Text { buf, .. }) =
                     self.current.as_ref().and_then(|p| self.docs.get(p))
                 {
@@ -2694,12 +2274,22 @@ impl Workspace {
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
                     let ts = chrono::Utc::now().timestamp() - secs;
-                    ui.label(
-                        RichText::new(format!("✔ {hash} · {}", util::ago(ts)))
-                            .small()
-                            .color(c.dim),
-                    )
-                    .on_hover_text("Last git commit. Versions are recorded automatically.");
+                    let r = ui
+                        .add(
+                            egui::Label::new(
+                                RichText::new(format!("✔ {hash} · {}", util::ago(ts)))
+                                    .small()
+                                    .color(c.dim),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(
+                            "The last version, recorded automatically as you work.\nClick for History, where you can also commit.",
+                        );
+                    if r.clicked() {
+                        self.right = RightPane::History;
+                        self.load_history();
+                    }
                 }
                 if let Some(r) = &self.last_result
                     && self.compile_rx.is_none()
@@ -2713,6 +2303,61 @@ impl Workspace {
                             .color(c.dim)
                     };
                     ui.label(txt.small());
+                }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                // A solid badge (a disabled button would be drawn faded).
+                if !label.is_empty() {
+                    egui::Frame::new()
+                        .fill(color)
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(label)
+                                    .strong()
+                                    .monospace()
+                                    .color(crate::theme::Palette::on(color)),
+                            );
+                        });
+                }
+                if mode == Mode::Command {
+                    let prefix = match self.vim.cmd_kind() {
+                        _ if plain => "Find: ",
+                        crate::editor::vim::CmdKind::Ex => ":",
+                        crate::editor::vim::CmdKind::SearchFwd => "/",
+                        crate::editor::vim::CmdKind::SearchBack => "?",
+                    };
+                    ui.label(
+                        RichText::new(format!("{prefix}{}▏", self.vim.cmdline))
+                            .monospace()
+                            .color(c.fg),
+                    );
+                } else {
+                    if let Some(cur) = &self.current {
+                        let dirty =
+                            matches!(self.docs.get(cur), Some(Doc::Text { buf, .. }) if buf.is_dirty());
+                        let main = cur.to_string_lossy() == self.project.meta.main_file;
+                        ui.label(
+                            RichText::new(format!(
+                                "{}{}{}",
+                                cur.display(),
+                                if dirty { " [+]" } else { "" },
+                                if main { "  (main)" } else { "" }
+                            ))
+                            .monospace()
+                            .color(c.fg),
+                        );
+                    }
+                    if show_stats {
+                        self.stats_inline(ui, c);
+                    }
+                    if let Some((msg, err)) = self.vim.message() {
+                        ui.label(RichText::new(msg).monospace().color(if err {
+                            c.error
+                        } else {
+                            c.dim
+                        }));
+                    }
                 }
             });
         });
@@ -3160,6 +2805,7 @@ impl Workspace {
     fn pdf_pane(
         &mut self,
         ui: &mut egui::Ui,
+        sh: &mut Shared,
         ctx: &egui::Context,
         c: &Colors,
         layout: Layout,
@@ -3168,32 +2814,33 @@ impl Workspace {
         let detached = layout == Layout::PdfWindow;
         egui::Panel::top("pdf-tools").frame(egui::Frame::new().fill(c.panel).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
             ui.horizontal(|ui| {
-                if detached {
-                    let compiling = self.compile_rx.is_some();
-                    let label = if compiling { "⟳ Compiling…" } else { "▶ Recompile" };
-                    let btn = egui::Button::new(RichText::new(label).color(c.on_accent).strong()).fill(c.accent);
-                    if ui.add(btn).on_hover_text("Compile the project").clicked() {
-                        self.recompile_clicked();
-                    }
-                    if ui.button("⇤ Dock").on_hover_text("Put the PDF back beside the editor and close this window").clicked() {
-                        want = Some(Layout::Split);
-                    }
+                // Compiling sits above the PDF, as in Overleaf. A narrow pane
+                // gets icons.
+                let compact = ui.available_width() < 600.0;
+                // Very narrow: no page number or zoom percentage.
+                let tiny = ui.available_width() < 400.0;
+                self.compile_group(ui, sh, c, compact, false);
+                ui.separator();
+                if detached && ui.button(if compact { "⇤" } else { "⇤ Dock" }).on_hover_text("Put the PDF back beside the editor and close this window").clicked() {
+                    want = Some(Layout::Split);
                 }
-                if ui.button("⇥ Show in PDF").on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-click the PDF to jump back to the code.").clicked() {
+                if ui.button(if compact { "⇥" } else { "⇥ Show in PDF" }).on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-click the PDF to jump back to the code.").clicked() {
                     self.forward_sync();
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("+").on_hover_text("Zoom in (Ctrl+scroll)").clicked() {
                         self.pdf.zoom_in();
                     }
-                    ui.label(RichText::new(format!("{:.0}%", self.pdf.zoom * 100.0)).small().color(c.dim));
+                    if !tiny {
+                        ui.label(RichText::new(format!("{:.0}%", self.pdf.zoom * 100.0)).small().color(c.dim));
+                    }
                     if ui.small_button("-").on_hover_text("Zoom out").clicked() {
                         self.pdf.zoom_out();
                     }
                     if ui.small_button("Fit").on_hover_text("Fit width").clicked() {
                         self.pdf.zoom = 1.0;
                     }
-                    if self.pdf.has_pdf() {
+                    if self.pdf.has_pdf() && !tiny {
                         ui.label(RichText::new(format!("{} / {}", self.pdf.current_page(), self.pdf.page_count())).small().color(c.dim));
                     }
                 });
@@ -4003,253 +3650,6 @@ impl Workspace {
             }
             Some(Act::DeleteTag(name)) => self.modal = Some(Modal::DeleteTag { name }),
         }
-    }
-
-    fn history_pane(&mut self, ui: &mut egui::Ui, sh: &mut Shared, c: &Colors) {
-        egui::Panel::top("hist-tools")
-            .frame(
-                egui::Frame::new()
-                    .fill(c.panel)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
-            )
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("History").strong());
-                    ui.label(
-                        RichText::new(format!("{} versions", self.history.commits.len()))
-                            .small()
-                            .color(c.dim),
-                    );
-                    let branch = self
-                        .history
-                        .refs
-                        .current
-                        .clone()
-                        .unwrap_or_else(|| "no branch".into());
-                    if ui
-                        .button(format!("🔀 {branch}"))
-                        .on_hover_text("Branches and tags")
-                        .clicked()
-                    {
-                        self.git_manager = true;
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button("✖")
-                            .on_hover_text("Back to the PDF")
-                            .clicked()
-                        {
-                            self.right = RightPane::Pdf;
-                        }
-                        if ui.small_button("⟳").clicked() {
-                            self.load_history();
-                        }
-                    });
-                });
-            });
-        let selected = self.history.selected.clone();
-        let commit = selected
-            .as_ref()
-            .and_then(|h| self.history.commits.iter().find(|x| &x.hash == h).cloned());
-        egui::Panel::top("hist-list")
-            .resizable(true)
-            .default_size(260.0)
-            .min_size(100.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(c.deep)
-                    .inner_margin(egui::Margin::symmetric(6, 4)),
-            )
-            .show(ui, |ui| {
-                if self.history.loading.is_some() && self.history.commits.is_empty() {
-                    ui.add(egui::Spinner::new().color(c.accent));
-                }
-                if let Some(e) = &self.history.error {
-                    ui.label(RichText::new(e).color(c.error));
-                }
-                let mut clicked = None;
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let mut last_day = String::new();
-                        for cm in &self.history.commits {
-                            let day = util::local_date(cm.time);
-                            if day != last_day {
-                                ui.add_space(4.0);
-                                ui.label(RichText::new(&day).small().strong().color(c.accent));
-                                last_day = day;
-                            }
-                            let is_sel = selected.as_deref() == Some(cm.hash.as_str());
-                            let auto = cm.subject.starts_with("Auto-commit");
-                            let time = chrono::DateTime::from_timestamp(cm.time, 0)
-                                .map(|d| {
-                                    d.with_timezone(&chrono::Local)
-                                        .format("%H:%M:%S")
-                                        .to_string()
-                                })
-                                .unwrap_or_default();
-                            let font = egui::TextStyle::Button.resolve(ui.style());
-                            let base = if is_sel {
-                                c.on_accent
-                            } else if auto {
-                                c.dim
-                            } else {
-                                c.fg
-                            };
-                            let mut job = egui::text::LayoutJob::default();
-                            let mut add = |t: &str, color: Color32| {
-                                job.append(t, 0.0, egui::TextFormat::simple(font.clone(), color));
-                            };
-                            add(&format!("{time}  {}  ", cm.short), base);
-                            // Branches and tags on this version.
-                            for r in &cm.refs {
-                                let (t, color) = match r {
-                                    RefName::Tag(n) => (format!("🏷 {n}  "), c.warning),
-                                    RefName::Branch(n) => (format!("🔀 {n}  "), c.success),
-                                };
-                                add(&t, if is_sel { c.on_accent } else { color });
-                            }
-                            add(&cm.subject, base);
-                            let b = egui::Button::new(job)
-                                .fill(if is_sel {
-                                    c.accent
-                                } else {
-                                    Color32::TRANSPARENT
-                                })
-                                .stroke(egui::Stroke::NONE)
-                                .min_size(egui::vec2(ui.available_width(), 0.0))
-                                .wrap_mode(egui::TextWrapMode::Truncate);
-                            if ui
-                                .add(b)
-                                .on_hover_text(format!(
-                                    "{}\n{} · {}",
-                                    cm.subject,
-                                    cm.author,
-                                    util::local_datetime(cm.time)
-                                ))
-                                .clicked()
-                            {
-                                clicked = Some(cm.hash.clone());
-                            }
-                        }
-                    });
-                if let Some(h) = clicked {
-                    self.load_patch(h);
-                }
-            });
-        egui::CentralPanel::no_frame().show(ui, |ui| {
-            let Some(cm) = commit else {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(30.0);
-                    ui.label(RichText::new("Select a version to see what changed").color(c.dim));
-                    ui.label(
-                        RichText::new("Versions are committed to git automatically.")
-                            .small()
-                            .color(c.faint),
-                    );
-                });
-                return;
-            };
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(8, 6))
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("↺ Restore this version").clicked() {
-                            self.modal = Some(Modal::Restore {
-                                hash: cm.hash.clone(),
-                                short: cm.short.clone(),
-                                when: util::local_datetime(cm.time),
-                            });
-                        }
-                        if ui.button("⬇ Download this version").clicked() {
-                            self.export_version(sh, &cm.hash, &cm.short);
-                        }
-                        if ui
-                            .button("🏷 Tag this version")
-                            .on_hover_text("Give this version a name")
-                            .clicked()
-                        {
-                            self.modal = Some(Modal::NewTag {
-                                name: String::new(),
-                                message: String::new(),
-                                target: cm.hash.clone(),
-                                label: format!("version {}", cm.short),
-                            });
-                        }
-                        if ui
-                            .button("🔀 Branch from here")
-                            .on_hover_text("Start a new branch at this version")
-                            .clicked()
-                        {
-                            self.modal = Some(Modal::NewBranch {
-                                name: String::new(),
-                                start: cm.hash.clone(),
-                                label: format!("version {}", cm.short),
-                                switch: true,
-                            });
-                        }
-                    });
-                    match &self.history.signature {
-                        Some((h, Some(sig))) if *h == cm.hash => {
-                            let color = if sig.is_good() {
-                                c.success
-                            } else if sig.status == 'B' {
-                                c.error
-                            } else {
-                                c.warning
-                            };
-                            ui.label(RichText::new(format!("🔏 {}", sig.describe())).color(color));
-                        }
-                        Some((h, None)) if *h == cm.hash => {
-                            ui.label(RichText::new("Not signed").small().color(c.faint));
-                        }
-                        _ => {}
-                    }
-                });
-            ui.separator();
-            egui::ScrollArea::both()
-                .auto_shrink([false, false])
-                .id_salt("patch")
-                .show(ui, |ui| {
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            match &self.history.patch {
-                                Some((h, text)) if *h == cm.hash => {
-                                    for line in text.lines().take(20000) {
-                                        let rt = RichText::new(line).monospace();
-                                        // Removed lines are also struck through and added
-                                        // lines tinted, so diffs read clearly even in
-                                        // monochrome themes like Lumon.
-                                        let rt = if line.starts_with("+++")
-                                            || line.starts_with("---")
-                                        {
-                                            rt.color(c.dim)
-                                        } else if line.starts_with('+') {
-                                            rt.color(c.success)
-                                                .background_color(c.success.gamma_multiply(0.14))
-                                        } else if line.starts_with('-') {
-                                            rt.color(c.error)
-                                                .strikethrough()
-                                                .background_color(c.error.gamma_multiply(0.10))
-                                        } else if line.starts_with("@@") {
-                                            rt.color(c.accent)
-                                        } else if line.starts_with("diff --git") {
-                                            rt.color(c.warning).strong()
-                                        } else {
-                                            rt.color(c.fg)
-                                        };
-                                        ui.add(egui::Label::new(rt).extend());
-                                    }
-                                }
-                                _ => {
-                                    ui.add(egui::Spinner::new().color(c.accent));
-                                }
-                            }
-                        });
-                });
-        });
     }
 
     fn modals(&mut self, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {

@@ -2,7 +2,7 @@
 
 An latex editor made in MY image, tuned for Omarchy, and inspired by Overleaf.
 
-![A project in OmaTeX: the file tree, the Vim editor on the left and the compiled PDF on the right. Show in PDF has highlighted the equation under the cursor.](docs/screenshots/editor.png)
+![A project in OmaTeX: the rail and the file tree with the file outline on the left, the Vim editor in the middle, and the compiled PDF on the right with Recompile above it. Show in PDF has highlighted the equation under the cursor.](docs/screenshots/editor.png)
 
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
 - **Import from zip**: bring in a project from Overleaf or anywhere else with **Import**, or drop `.zip` files onto the home screen.
@@ -19,11 +19,11 @@ An latex editor made in MY image, tuned for Omarchy, and inspired by Overleaf.
 <table>
 <tr>
 <td width="50%"><img src="docs/screenshots/home.png" alt="The project list with tags, a pinned project and quick actions"></td>
-<td width="50%"><img src="docs/screenshots/history.png" alt="History: versions by day with a tag and a branch, and the diff of one version"></td>
+<td width="50%"><img src="docs/screenshots/history.png" alt="History: versions by day with a tag and a branch, one version selected with the files it changed and its diff"></td>
 </tr>
 <tr>
 <td><b>Home screen.</b> Projects with tags, pinning, search and quick actions.</td>
-<td><b>History.</b> Every version, its diff, and restore, download, tag or branch.</td>
+<td><b>History.</b> Every version, the files it changed and its diff; commit, restore, download, tag or branch.</td>
 </tr>
 <tr>
 <td><img src="docs/screenshots/references.png" alt="The reference manager showing a project's references and the BibTeX of one"></td>
@@ -65,14 +65,20 @@ omatex --list          print all projects
 
 ## Working in a project
 
+The window is laid out as in Overleaf:
+
+- **The top bar** is about the project as a whole: **⏴ Projects**, the project's name (click it to rename), the review mode, **🕓 History**, **◫ Layout**, the live session, **⇅ Share** and **⚙** Settings. In a narrow window its buttons shrink to icons, so the name keeps its room.
+- **The rail** on the left edge opens the panels: **🗀** files and the file outline, **💬** review, **💭** chat and **📖** references. The review and chat buttons show a count: changes and comments to look at, and messages you have not read.
+- **Compiling** sits above the PDF: **▶ Recompile**, its **⏷** menu and **≡ Logs**, next to **Show in PDF**. When no PDF is on screen (Editor only, the PDF in its own window, or History in its place) they move to the top bar.
+
 | | |
 |---|---|
 | Where you left off | Opening a project returns to the file you had open, with the cursor where it was, and every other file you had opened keeps its own position. This stops once the project was last open 90 days ago or more (about 3 months); change the limit, or turn it off, in Settings → **Projects**. |
-| Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or the **Recompile** button. The ▾ menu has a clean rebuild, stop, and the main-document setting. |
-| Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project (pick it in the ▾ menu next to **Recompile**), through `latexmk` (bibtex/biber are handled for you). |
+| Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or **▶ Recompile** above the PDF. The **⏷** menu next to it has auto compile, a clean rebuild, stop, the engine and the main-document setting. **≡ Logs** beside them shows the errors and warnings (it shows their counts when there are any). |
+| Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project (pick it in the ⏷ menu next to **Recompile**), through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
-| Layout | The **◫** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; double-click the PDF to jump to the code in split view. In **Editor only** and **PDF only** a **⇄ PDF only** / **⇄ Editor only** button in the top bar swaps between the two in one click. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
-| References | **📖 References**, `Ctrl+Shift+R` or `:Refs` opens the citation manager: cite from your library at the cursor, with the reference copied into the project's `.bib`. See [References and citations](#references-and-citations). |
+| Layout | The **◫ Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; double-click the PDF to jump to the code in split view. In **Editor only** and **PDF only** a **⇄ PDF only** / **⇄ Editor only** button in the top bar swaps between the two in one click. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
+| References | **📖** on the rail, `Ctrl+Shift+R` or `:Refs` opens the citation manager: cite from your library at the cursor, with the reference copied into the project's `.bib`. See [References and citations](#references-and-citations). |
 | Spelling | Misspelled words in `.tex` files get a red underline. Right-click one for suggestions. See [Spell checking](#spell-checking). |
 | Breaking lines while typing | Turn on **Break lines while typing** in Settings → **Editor** and set the **Line width** (80 characters by default; a faint guide marks it). When typing in insert mode goes past it, the line breaks at the last space that fits, and the word you are typing comes down with the cursor, along with anything after it on the line. The new line keeps the indentation, and a `%` comment goes on as a comment (`\%` is not a comment). A word longer than the line goes on a line of its own. `u` undoes the breaks together with the typing. `:set tw=N` changes the width until you leave the project, and `:set tw=0` turns it off. |
 | Word count | Turn on **Show word count, headers and math** in Settings → **Editor**. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
@@ -80,14 +86,14 @@ omatex --list          print all projects
 | Code → PDF | **Show in PDF**. |
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
 | PDF keys | Click the PDF to give it the keyboard (a thin line shows it has it); `Esc` or a click in the editor gives it back. In **PDF only** and in its own window it always has the keyboard. With Vim keys: `j`/`k` scroll, `h`/`l` move sideways, `Ctrl-d`/`Ctrl-u` half a screen, `Ctrl-f`/`Ctrl-b` and `Space`/`Shift+Space` a screen, `J`/`K` next and previous page, `gg`/`G` first and last page, `12G` (or `12gg`) page 12, `+`/`-` zoom, `=` fit width. Counts work (`3j`). Without Vim keys: arrows, `Page Up`/`Page Down`, `Space`/`Shift+Space`, `Home`/`End` for the first and last page, and `+`/`-`/`=` for zoom. |
-| Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ▾ menu. Settings can also format on every save. See [Formatter](#formatter). |
+| Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ⏷ menu next to **Recompile**. Settings can also format on every save. See [Formatter](#formatter). |
 | File outline | Under the file tree, as in Overleaf: the sections of the open `.tex` file (`\part`, `\chapter`, `\section` down to `\subparagraph`), nested. Click one to go to it; the section the cursor is in is highlighted. Click **File outline** to fold it away, and drag the line above it to give it more or less room. Sections in files you `\input` or `\include` are not shown, as in Overleaf. |
 | Mode | The **✏ Editing ⏷** menu in the top bar switches between Editing, Reviewing (track changes) and Viewing, as in Overleaf. See [Reviewing](#reviewing). |
-| Review | **💬 Review** in the top bar, `Ctrl+J` (without Vim keys) or `:review` opens the review panel beside the editor: tracked changes and comments, each next to its text. See [Reviewing](#reviewing). |
-| Chat | **💭 Chat** in the top bar or `:chat` opens the chat on the right, for talking with the others in a live session. See [Chat](#chat). |
+| Review | **💬** on the rail, `Ctrl+J` (without Vim keys) or `:review` opens the review panel beside the editor: tracked changes and comments, each next to its text. See [Reviewing](#reviewing). |
+| Chat | **💭** on the rail or `:chat` opens the chat on the right, for talking with the others in a live session. See [Chat](#chat). |
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
-| History | **History** lists every version by day, with its branches and tags. Select one to see its diff and whether it is signed, then **Restore** it, **Download** it as a zip, **Tag** it or **Branch from here**. A restore never loses anything: the current state is committed first. |
-| Branches and tags | The **🔀 branch** button in History opens **Branches & tags**; see [Branches, tags and signing](#branches-tags-and-signing). |
+| History | **🕓 History** in the top bar (or a click on the last version's stamp in the status line) shows the versions in the PDF's place, by day, with their branches and tags. **✔ Commit now…** records your work as a version with a name you choose. **All** lists every version; **Named** leaves out the ones OmaTeX recorded on its own (auto-commits and snapshots). Select a version to see who made it, when, and whether it is signed, then the files it changed with how many lines each gained and lost; pick a file to read just its changes, or **All files**. **↺ Restore** brings the version back and **⬇ Download** saves it as a zip; **⋯** tags it or starts a branch there. A restore never loses anything: the current state is committed first. |
+| Branches and tags | The **🔀 branch ⏷** menu at the top of History switches branches and makes new ones; **Branches & tags…** in it merges, renames and deletes them and manages tags. See [Branches, tags and signing](#branches-tags-and-signing). |
 | Download | In the **⇅ Share** menu: the project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
 
 Everything is saved automatically (700 ms after the last edit) and committed when you leave a project or close the window.
@@ -165,7 +171,7 @@ Each block change is a single undo step.
 
 ## Branches, tags and signing
 
-The button with the current branch's name at the top of History opens **Branches & tags**.
+The **🔀** menu with the current branch's name at the top of History switches branches; its **Branches & tags…** opens the full list.
 
 - **Branches** are separate lines of versions, for example a shorter draft next to the full paper.
   - **New branch** starts one from the current version. **Branch from here** in History starts one from an older version.
@@ -177,7 +183,7 @@ The button with the current branch's name at the top of History opens **Branches
 
 ## Reviewing
 
-Reviewing works like Overleaf's: changes are tracked, comments sit beside the text they are about, and everything is accepted or rejected one at a time or all at once. Open the review panel with **💬 Review** in the top bar, `Ctrl+J` without Vim keys, or `:review`. Every change and comment is shown on a card lined up with its line in the editor; click a card to go to its text. The panel opens by itself when a project has changes or comments to look at.
+Reviewing works like Overleaf's: changes are tracked, comments sit beside the text they are about, and everything is accepted or rejected one at a time or all at once. Open the review panel with **💬** on the rail, `Ctrl+J` without Vim keys, or `:review`. Every change and comment is shown on a card lined up with its line in the editor; click a card to go to its text. The panel opens by itself when a project has changes or comments to look at.
 
 **Modes.** The mode menu in the top bar (**✏ Editing ⏷**, **📝 Reviewing ⏷** or **👁 Viewing ⏷**, coloured when it is not Editing) switches between the three modes Overleaf has. The top of the review panel says which one is on.
 
@@ -234,7 +240,7 @@ Connections are end-to-end encrypted ([iroh](https://www.iroh.computer/), QUIC) 
 
 ### Chat
 
-**💭 Chat** in the top bar (or `:chat`) opens a chat on the right side of the window, as in Overleaf. What you write reaches everyone in the live session; type a message and press `Enter` (`Shift+Enter` for a new line). Your own messages are on the right, the others' on the left with their name in their colour, and messages one person sends close together are grouped. Point at a time to see the date.
+**💭** on the rail (or `:chat`) opens a chat on the right side of the window, as in Overleaf. What you write reaches everyone in the live session; type a message and press `Enter` (`Shift+Enter` for a new line). Your own messages are on the right, the others' on the left with their name in their colour, and messages one person sends close together are grouped. Point at a time to see the date.
 
 While the chat is closed, a new message pops up at the bottom of the window and the **💭** button counts the ones you have not seen.
 
@@ -242,7 +248,7 @@ The chat stays with the project (in `chat.json`, next to `project.toml`, not in 
 
 ## References and citations
 
-OmaTeX keeps a **reference library** shared by all your projects, and cites from it the way Overleaf's reference manager does. Open it with **References** on the project list, or in a project with **📖 References**, `Ctrl+Shift+R` or `:Refs`.
+OmaTeX keeps a **reference library** shared by all your projects, and cites from it the way Overleaf's reference manager does. Open it with **References** on the project list, or in a project with **📖** on the rail, `Ctrl+Shift+R` or `:Refs`.
 
 | | |
 |---|---|
