@@ -1,6 +1,6 @@
 # OmaTeX
 
-An offline, Overleaf-style LaTeX editor for [Omarchy](https://omarchy.org), written in Rust.
+An latex editor made in MY image, tuned for Omarchy, and inspired by Overleaf.
 
 ![A project in OmaTeX: the file tree, the Vim editor on the left and the compiled PDF on the right. Show in PDF has highlighted the equation under the cursor.](docs/screenshots/editor.png)
 
