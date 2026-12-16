@@ -335,6 +335,16 @@ impl Outline {
         // Headings under a folded one are hidden until a heading of its
         // level or higher.
         let mut hidden_below: Option<usize> = None;
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        // Guide lines, as in Overleaf's outline: one down from each open
+        // heading's caret, beside everything nested in it.
+        let caret_w = ui.fonts_mut(|f| {
+            f.layout_no_wrap("▾".to_string(), font.clone(), c.dim)
+                .size()
+                .x
+        });
+        let gap = ui.spacing().item_spacing.y;
+        let guide = egui::Stroke::new(1.0, c.faint);
         for (i, h) in hs.iter().enumerate() {
             if let Some(l) = hidden_below {
                 if h.level > l {
@@ -363,7 +373,17 @@ impl Outline {
             } else if resp.hovered() {
                 p.rect_filled(rect, 3.0, c.raised.gamma_multiply(0.5));
             }
-            let font = egui::TextStyle::Button.resolve(ui.style());
+            // A heading shown at depth k sits in an open heading at every
+            // depth above it (folded ones hide what is in them), so its row
+            // carries a piece of each of their lines. Each piece also spans
+            // the gap above the row, so the pieces join up.
+            for j in 0..depth[i] {
+                let x = ui
+                    .painter()
+                    .round_to_pixel_center(rect.left() + 4.0 + j as f32 * 14.0 + caret_w / 2.0);
+                ui.painter()
+                    .vline(x, egui::Rangef::new(rect.top() - gap, rect.bottom()), guide);
+            }
             if kids[i] {
                 p.text(
                     caret_rect.left_center() + egui::vec2(2.0, 0.0),
@@ -376,7 +396,7 @@ impl Outline {
             let text_x = x0 + 16.0;
             let mut job = egui::text::LayoutJob::simple_singleline(
                 h.title.clone(),
-                font,
+                font.clone(),
                 if here { c.accent } else { c.fg },
             );
             job.wrap = egui::text::TextWrapping {
