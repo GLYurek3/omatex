@@ -23,6 +23,7 @@ use crate::share_view::{self, MergeAction};
 use crate::theme::Colors;
 use crate::util;
 
+mod chat_ui;
 mod live_sync;
 mod review_ui;
 
@@ -250,6 +251,9 @@ pub struct Workspace {
     review_ui: review_ui::ReviewUi,
     /// Who this frame's edits are tracked for (Reviewing mode).
     review_who: Option<crate::review::Who>,
+    /// Messages with the others in live sessions.
+    chat: crate::chat::Chat,
+    chat_ui: chat_ui::ChatUi,
     /// Live session host: the project being packed for an allowed guest.
     admit_rx: Option<Receiver<(String, Result<Vec<u8>, String>)>>,
     /// Changes from a change file, shown in the merge screen.
@@ -442,6 +446,8 @@ impl Workspace {
             review: crate::review::Review::load(&project.dir.join("review.json")),
             review_ui: Default::default(),
             review_who: None,
+            chat: Self::load_chat(&project.dir),
+            chat_ui: Default::default(),
             incoming: None,
             pending_changes: None,
             project,
@@ -1855,29 +1861,37 @@ impl Workspace {
                             self.open_refs(sh);
                         }
                     }
-                    // Review: the panel, and the mode when it is not Editing.
+                    // Chat, with what came while it was closed.
+                    let unread = self.chat_ui.unread;
+                    let mut text = pick("💭 Chat", "💭").to_string();
+                    if unread > 0 {
+                        text.push_str(&format!(" {unread}"));
+                    }
+                    let mut rt = RichText::new(text);
+                    if unread > 0 {
+                        rt = rt.color(c.accent).strong();
+                    }
+                    if ui
+                        .selectable_label(self.chat_ui.open, rt)
+                        .on_hover_text(if unread > 0 {
+                            format!("Chat: {unread} new (:chat)")
+                        } else {
+                            "Chat with the others in a live session (:chat)".to_string()
+                        })
+                        .clicked()
+                    {
+                        self.chat_toggle();
+                    }
+                    // Review: the panel with tracked changes and comments.
                     let (changes, threads) = self.review_counts();
-                    let (icon, word, color) = match self.review.mode {
-                        crate::review::Mode::Editing => ("💬", "Review", None),
-                        crate::review::Mode::Reviewing => ("💬", "Reviewing", Some(c.success)),
-                        crate::review::Mode::Viewing => ("👁", "Viewing", Some(c.warning)),
-                    };
                     let n = changes + threads;
-                    let mut text = if compact {
-                        icon.to_string()
-                    } else {
-                        format!("{icon} {word}")
-                    };
+                    let mut text = pick("💬 Review", "💬").to_string();
                     if n > 0 {
                         text.push_str(&format!(" {n}"));
                     }
-                    let mut rt = RichText::new(text);
-                    if let Some(col) = color {
-                        rt = rt.color(col);
-                    }
                     let keys = if sh.settings.vim_mode { ":review" } else { "Ctrl+J" };
                     if ui
-                        .selectable_label(self.review_ui.open, rt)
+                        .selectable_label(self.review_ui.open, text)
                         .on_hover_text(format!(
                             "Review: tracked changes and comments ({keys})\n{changes} changes · {threads} open comments"
                         ))
@@ -1885,6 +1899,52 @@ impl Workspace {
                     {
                         self.review_ui.open = !self.review_ui.open;
                     }
+                    // The mode, as Overleaf's Editing / Reviewing / Viewing switch.
+                    let mode = self.review.mode;
+                    let (icon, color) = match mode {
+                        crate::review::Mode::Editing => ("✏", c.fg),
+                        crate::review::Mode::Reviewing => ("📝", c.success),
+                        crate::review::Mode::Viewing => ("👁", c.warning),
+                    };
+                    let text = if compact {
+                        format!("{icon} ⏷")
+                    } else {
+                        format!("{icon} {} ⏷", mode.label())
+                    };
+                    ui.menu_button(RichText::new(text).color(color), |ui| {
+                        for m in crate::review::Mode::ALL {
+                            let keys = match m {
+                                crate::review::Mode::Reviewing => "  Ctrl+Shift+A",
+                                _ => "",
+                            };
+                            let r = ui.selectable_label(
+                                mode == m,
+                                RichText::new(m.label()).strong(),
+                            );
+                            ui.label(
+                                RichText::new(format!("{}{keys}", m.hint()))
+                                    .small()
+                                    .color(c.dim),
+                            );
+                            ui.add_space(4.0);
+                            if r.clicked() {
+                                self.review_set_mode(sh, m);
+                                ui.close();
+                            }
+                        }
+                        ui.separator();
+                        ui.label(
+                            RichText::new(":review editing · reviewing · viewing")
+                                .small()
+                                .color(c.faint),
+                        );
+                    })
+                    .response
+                    .on_hover_text(format!(
+                        "{}: {}\nEditing, Reviewing (track changes) or Viewing",
+                        mode.label(),
+                        mode.hint()
+                    ));
                     let hist = ui
                         .selectable_label(
                             self.right == RightPane::History,
@@ -2076,6 +2136,22 @@ impl Workspace {
             && !*sh.show_settings
             && !self.refs_open
             && sh.live.join.is_none();
+
+        // ---------------------------------------------------------------- chat
+        if self.chat_ui.open {
+            let w = ui.available_width();
+            egui::Panel::right("ws-chat")
+                .resizable(true)
+                .default_size((w * 0.25).clamp(220.0, 320.0))
+                .min_size(220.0)
+                .max_size(560.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(c.panel)
+                        .inner_margin(egui::Margin::symmetric(8, 8)),
+                )
+                .show(ui, |ui| self.chat_panel(ui, sh, &c));
+        }
 
         // ---------------------------------------------------------------- right pane
         // History takes the PDF's place; with no PDF pane it opens on the right.
@@ -2314,6 +2390,7 @@ impl Workspace {
                     },
                     Effect::References => self.open_refs(sh),
                     Effect::Review(arg) => self.review_command(sh, &arg),
+                    Effect::Chat => self.chat_toggle(),
                     Effect::CiteFromLibrary(key) => {
                         match self.add_to_project(std::slice::from_ref(&key), sh.library) {
                             Ok((file, added)) if !added.is_empty() => self.vim.set_message(

@@ -6,9 +6,9 @@ An latex editor made in MY image, tuned for Omarchy, and inspired by Overleaf.
 
 - **Projects home screen**: search, sort, tags, archive, trash, copies, and quick downloads (zip, PDF).
 - **Import from zip**: bring in a project from Overleaf or anywhere else with **Import**, or drop `.zip` files onto the home screen.
-- **Working with others, no server needed**: send your changes as one file by any route you like (email, chat, a USB stick). The others merge it, settling any clashes line by line. Or start a **live session**: others join with an invite code you approve, over an encrypted peer-to-peer connection.
+- **Working with others, no server needed**: send your changes as one file by any route you like (email, chat, a USB stick). The others merge it, settling any clashes line by line. Or start a **live session**: others join with an invite code you approve, over an encrypted peer-to-peer connection, and you can **chat** while you work.
 - **Templates**: seven built-in ones (blank, article, report/thesis, beamer, homework, letter, CV). You can save any project as your own template, and drag the templates into the order you like.
-- **Reviewing, as in Overleaf**: track changes, comments with replies, and accept or reject, each person in their own colour. Editing, Reviewing and Viewing modes. Works in live sessions too.
+- **Reviewing, as in Overleaf**: track changes, comments with replies, and accept or reject, each person in their own colour. Editing, Reviewing and Viewing modes, switched from the top bar. Works in live sessions too.
 - **Project view**: file tree with the file outline under it, a Vim editor and a live PDF preview with SyncTeX in both directions. Layouts as in Overleaf: split view, editor only, PDF only, or the PDF in a separate window.
 - **Spell checking** in English: misspelled words get a red underline; right-click one (or `z=`) for suggestions. Commands, math, labels, citations and file names are not checked.
 - **History in git**: every project is a git repository. Changes are committed automatically every minute (you can change this), plus snapshots before risky operations. You can browse diffs, restore a version or download any version.
@@ -82,7 +82,9 @@ omatex --list          print all projects
 | PDF keys | Click the PDF to give it the keyboard (a thin line shows it has it); `Esc` or a click in the editor gives it back. In **PDF only** and in its own window it always has the keyboard. With Vim keys: `j`/`k` scroll, `h`/`l` move sideways, `Ctrl-d`/`Ctrl-u` half a screen, `Ctrl-f`/`Ctrl-b` and `Space`/`Shift+Space` a screen, `J`/`K` next and previous page, `gg`/`G` first and last page, `12G` (or `12gg`) page 12, `+`/`-` zoom, `=` fit width. Counts work (`3j`). Without Vim keys: arrows, `Page Up`/`Page Down`, `Space`/`Shift+Space`, `Home`/`End` for the first and last page, and `+`/`-`/`=` for zoom. |
 | Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ▾ menu. Settings can also format on every save. See [Formatter](#formatter). |
 | File outline | Under the file tree, as in Overleaf: the sections of the open `.tex` file (`\part`, `\chapter`, `\section` down to `\subparagraph`), nested. Click one to go to it; the section the cursor is in is highlighted. Click **File outline** to fold it away, and drag the line above it to give it more or less room. Sections in files you `\input` or `\include` are not shown, as in Overleaf. |
+| Mode | The **✏ Editing ⏷** menu in the top bar switches between Editing, Reviewing (track changes) and Viewing, as in Overleaf. See [Reviewing](#reviewing). |
 | Review | **💬 Review** in the top bar, `Ctrl+J` (without Vim keys) or `:review` opens the review panel beside the editor: tracked changes and comments, each next to its text. See [Reviewing](#reviewing). |
+| Chat | **💭 Chat** in the top bar or `:chat` opens the chat on the right, for talking with the others in a live session. See [Chat](#chat). |
 | Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
 | History | **History** lists every version by day, with its branches and tags. Select one to see its diff and whether it is signed, then **Restore** it, **Download** it as a zip, **Tag** it or **Branch from here**. A restore never loses anything: the current state is committed first. |
 | Branches and tags | The **🔀 branch** button in History opens **Branches & tags**; see [Branches, tags and signing](#branches-tags-and-signing). |
@@ -114,6 +116,7 @@ The editor uses its own Vim engine. It supports:
   - `:s/pat/rep/gi`, `:d`, `:y`, `:>`, `:<`, `:j`, `:noh`, `:u`, `:red`.
   - `:make` compiles.
   - `:Refs` (also `:refs`, `:Cite`, `:Bib`) opens the citation manager.
+  - `:chat` opens or closes the chat.
   - `:review` opens or closes the review panel; `:review comment` comments on the selection, `:review track` turns track changes on and off, and `:review editing`, `:review reviewing`, `:review viewing` pick the mode.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
   - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, `sw=N` and `tw=N` (break lines past column N while typing; 0 is off).
@@ -176,7 +179,7 @@ The button with the current branch's name at the top of History opens **Branches
 
 Reviewing works like Overleaf's: changes are tracked, comments sit beside the text they are about, and everything is accepted or rejected one at a time or all at once. Open the review panel with **💬 Review** in the top bar, `Ctrl+J` without Vim keys, or `:review`. Every change and comment is shown on a card lined up with its line in the editor; click a card to go to its text. The panel opens by itself when a project has changes or comments to look at.
 
-**Modes.** The menu at the top of the panel switches between the three modes Overleaf has:
+**Modes.** The mode menu in the top bar (**✏ Editing ⏷**, **📝 Reviewing ⏷** or **👁 Viewing ⏷**, coloured when it is not Editing) switches between the three modes Overleaf has. The top of the review panel says which one is on.
 
 | Mode | What it does |
 |---|---|
@@ -219,11 +222,23 @@ Everyone edits the same files at once. What you type reaches the others as you t
 
 **Reviewing** works in a session too: tracked changes and comments go to everyone along with the text, each in its author's colour. Each person picks their own mode, so one can review while another edits. Accepting, rejecting, replying and resolving reach the others at once. When you join, the session's changes and comments replace your own for the files it shares.
 
+**Chat** works in a session: see [Chat](#chat).
+
 **Undo** takes back only your own typing, never someone else's. When the session ends, undo history from the session is cleared, so it cannot bring back text over others' changes.
 
 The session ends when the host ends it, closes the project or quits; everyone keeps their copy with all the edits. Versions are still yours: commit when you like, and **⇅ Share → Send changes as a file…** works as before.
 
 Connections are end-to-end encrypted ([iroh](https://www.iroh.computer/), QUIC) and go straight between computers when they can. When they cannot, a **relay** passes the encrypted traffic along. Settings → **Working with others** chooses it: iroh's free public relays (the default), a relay you run, or none (then only computers on the same network or VPN can join). The same page sets **Your name**, which others see; empty uses your git name.
+
+**The invite code names the host's relay**, and whoever joins with it uses that relay for the session, whatever their own setting is. So if you run your own [iroh relay](https://docs.rs/iroh-relay), the people you invite find you through it without setting anything up; the join window says which relay the session uses. Their settings stay as they are. Codes from older versions of OmaTeX name no relay; joining with one uses your own setting, as before.
+
+### Chat
+
+**💭 Chat** in the top bar (or `:chat`) opens a chat on the right side of the window, as in Overleaf. What you write reaches everyone in the live session; type a message and press `Enter` (`Shift+Enter` for a new line). Your own messages are on the right, the others' on the left with their name in their colour, and messages one person sends close together are grouped. Point at a time to see the date.
+
+While the chat is closed, a new message pops up at the bottom of the window and the **💭** button counts the ones you have not seen.
+
+The chat stays with the project (in `chat.json`, next to `project.toml`, not in git), so you can read it again later. Someone who joins a session sees what was said before, and when a session starts, everyone's earlier messages for the project are put together. Without a live session the chat can be read but not written to.
 
 ## References and citations
 
@@ -403,6 +418,7 @@ Right-click a tag, in the sidebar or on a project, to pick its color. The eight 
 ~/.local/share/omatex/projects/<id>/project.toml   name, tags, archived/trashed, engine, main file
 ~/.local/share/omatex/projects/<id>/positions.toml the open file and cursor positions from last time
 ~/.local/share/omatex/projects/<id>/review.json    tracked changes and comments (see Reviewing)
+~/.local/share/omatex/projects/<id>/chat.json      the chat from live sessions (see Chat)
 ~/.local/share/omatex/projects/<id>/files/         your sources: a normal git repository
 ~/.local/share/omatex/projects/<id>/build/         latexmk output (PDF, logs, SyncTeX)
 ~/.local/share/omatex/templates/<id>/              your templates

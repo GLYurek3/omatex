@@ -153,6 +153,8 @@ pub enum Effect {
     /// `:review [comment|track|editing|reviewing|viewing]`: the review
     /// panel (alone: show or hide it).
     Review(String),
+    /// `:chat`: show or hide the chat.
+    Chat,
     /// A reference from the library was cited by completion: copy it into
     /// the project's bibliography.
     CiteFromLibrary(String),
@@ -5136,6 +5138,7 @@ impl Vim {
             "review" | "Review" => self
                 .effects
                 .push(Effect::Review(arg_nobang.trim().to_string())),
+            "chat" | "Chat" => self.effects.push(Effect::Chat),
             "make" | "compile" | "Make" | "latex" | "VimtexCompile" => {
                 self.effects.push(Effect::Compile)
             }
@@ -6337,6 +6340,7 @@ mod tests {
             t.keys(":Review comment<CR>"),
             vec![Effect::Review("comment".into())]
         );
+        assert_eq!(t.keys(":chat<CR>"), vec![Effect::Chat]);
     }
 
     #[test]

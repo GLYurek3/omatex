@@ -15,6 +15,7 @@ mod settings_view;
 mod share;
 mod share_view;
 mod bib;
+mod chat;
 mod library;
 mod live;
 mod livedoc;

@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, RichText};
 
 use crate::app::Toasts;
-use crate::collab::{Cmd, Cursor, Event, Invite, Peer, Role, Session};
+use crate::collab::{Cmd, Cursor, Event, Invite, Peer, Relay, Role, Session};
 use crate::config::Settings;
 use crate::livedoc::LiveDoc;
 use crate::theme::Colors;
@@ -50,6 +50,8 @@ pub struct Live {
     pub project_id: Option<String>,
     pub project_name: String,
     pub host_name: String,
+    /// The relay the session goes through (a guest's is the host's).
+    pub relay: Option<Relay>,
     /// The session window is open.
     pub window: bool,
     pub join: Option<JoinForm>,
@@ -104,7 +106,8 @@ impl Live {
             return Err("A live session is already running".into());
         }
         let name = settings.display_name();
-        let s = Session::host(&settings.relay(), &name, project_name, Self::waker(ctx))?;
+        let relay = settings.relay();
+        let s = Session::host(&relay, &name, project_name, Self::waker(ctx))?;
         doc.take_outbox();
         *self = Live {
             session: Some(s),
@@ -112,6 +115,7 @@ impl Live {
             project_id: Some(project_id.to_string()),
             project_name: project_name.to_string(),
             host_name: name,
+            relay: Some(relay),
             window: true,
             doc: Some(Rc::new(RefCell::new(doc))),
             ..Live::default()
@@ -189,15 +193,12 @@ impl Live {
             return Err("Leave the current live session first".into());
         }
         let invite = Invite::decode(code)?;
-        let s = Session::join(
-            &settings.relay(),
-            &settings.display_name(),
-            code,
-            Self::waker(ctx),
-        )?;
+        let own = settings.relay();
+        let s = Session::join(&own, &settings.display_name(), code, Self::waker(ctx))?;
         *self = Live {
             session: Some(s),
             phase: Some(Phase::Connecting),
+            relay: Some(invite.relay_for(&own)),
             project_name: invite.project,
             host_name: invite.host,
             window: true,
@@ -391,12 +392,20 @@ impl Live {
                     );
                 });
                 if !relay {
+                    let text = if self.relay == Some(Relay::Off) {
+                        "No relay is in use (see Settings → Working with others), so only people on your network can join."
+                    } else {
+                        "The relay could not be reached, so only people on your network can join. Check the relay in Settings → Working with others."
+                    };
+                    ui.label(RichText::new(text).small().color(c.warning));
+                } else if let Some(Relay::Custom(url)) = &self.relay {
                     ui.label(
-                        RichText::new(
-                            "No relay is in use (see Settings → Working with others), so only people on your network can join.",
-                        )
+                        RichText::new(format!(
+                            "The code tells the others' OmaTeX to use your relay ({}) to find you.",
+                            url.trim()
+                        ))
                         .small()
-                        .color(c.warning),
+                        .color(c.faint),
                     );
                 }
             }
@@ -417,6 +426,18 @@ impl Live {
                     "In {}'s session for \"{}\".",
                     self.host_name, self.project_name
                 ));
+                let note = match &self.relay {
+                    Some(Relay::Custom(url)) => Some(format!(
+                        "Through {}'s relay ({}), as their invite said.",
+                        self.host_name,
+                        url.trim()
+                    )),
+                    Some(Relay::Off) => Some("Without a relay, as the host's invite said.".into()),
+                    _ => None,
+                };
+                if let Some(note) = note {
+                    ui.label(RichText::new(note).small().color(c.faint));
+                }
             }
             None => {}
         }
@@ -533,6 +554,9 @@ impl Live {
                 (_, true) => {}
                 (Ok(inv), _) => {
                     ui.label(format!("\"{}\", hosted by {}", inv.project, inv.host));
+                    if let Some(note) = relay_note(inv, &settings.relay()) {
+                        ui.label(RichText::new(note).small().color(c.dim));
+                    }
                 }
                 (Err(e), _) => {
                     ui.label(RichText::new(e).small().color(c.warning));
@@ -578,6 +602,30 @@ impl Live {
             self.join = None;
         }
     }
+}
+
+/// What joining with `inv` does about the relay, when it is not the
+/// user's own.
+fn relay_note(inv: &Invite, own: &Relay) -> Option<String> {
+    let theirs = inv.relay.as_ref()?;
+    if theirs == own {
+        return None;
+    }
+    Some(match theirs {
+        Relay::Custom(url) => format!(
+            "{} runs their own relay ({}). OmaTeX uses it for this session to find them; your settings stay as they are.",
+            inv.host,
+            url.trim()
+        ),
+        Relay::Public => format!(
+            "{} uses iroh's public relays, so this session does too; your settings stay as they are.",
+            inv.host
+        ),
+        Relay::Off => format!(
+            "{} uses no relay: you can join only from the same network.",
+            inv.host
+        ),
+    })
 }
 
 /// A steady color per person, from their key.

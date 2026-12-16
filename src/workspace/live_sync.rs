@@ -18,6 +18,8 @@
 //! key of its own in the document, its position kept as anchors in the
 //! file's text, so it stays put whatever others type meanwhile. Ours go
 //! out after our text does; others' are taken after their text is in.
+//!
+//! So does the chat: a key per message (see [`crate::chat`]).
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -270,6 +272,11 @@ impl Workspace {
         doc
     }
 
+    /// Whether this window is in step with a live session.
+    pub(super) fn live_attached(&self) -> bool {
+        self.live.attached
+    }
+
     /// Before the window is drawn: see the module's documentation.
     pub(super) fn live_sync(&mut self, ctx: &egui::Context, sh: &mut Shared) {
         let doc = match &sh.live.doc {
@@ -312,6 +319,9 @@ impl Workspace {
             // After the text they belong to.
             if !touched.review.is_empty() {
                 self.live_review_take(&doc, &touched.review);
+            }
+            if !touched.chat.is_empty() {
+                self.chat_take(&doc, &touched.chat, sh);
             }
         }
 
@@ -504,6 +514,7 @@ impl Workspace {
         self.live_scan_disk(doc);
         self.live.scanned = Some(Instant::now());
         self.live_review_attach(doc);
+        self.chat_attach(doc);
         if wrote {
             self.rescan();
             self.refresh_index();

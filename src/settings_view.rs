@@ -388,7 +388,7 @@ pub fn collab_page(ui: &mut Ui, c: &Colors, s: &mut crate::config::Settings) -> 
                 c,
                 true,
                 "Relay address",
-                "Everyone in a session should use the same relay.",
+                "Invite codes you make name it, so the people you invite use it too.",
                 260.0,
                 |ui| {
                     changed |= ui

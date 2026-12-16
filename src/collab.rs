@@ -36,7 +36,8 @@ const MAX_PROJECT: u64 = 1 << 30;
 const NAME_MAX: usize = 40;
 
 /// Which relay helps computers that cannot reach each other directly.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Relay {
     /// iroh's free public relays.
     Public,
@@ -106,6 +107,10 @@ pub struct Invite {
     /// The project's and the host's names, to show before joining.
     pub project: String,
     pub host: String,
+    /// The host's relay, which guests use too, to find the host (codes
+    /// from before this was added have none: guests use their own).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<Relay>,
 }
 
 impl Invite {
@@ -131,7 +136,18 @@ impl Invite {
         if inv.v > VERSION {
             return Err("This invite is from a newer OmaTeX. Update OmaTeX to join.".into());
         }
+        if let Some(r) = &inv.relay
+            && r.mode().is_err()
+        {
+            return Err("This invite names a relay that is not a valid address.".into());
+        }
         Ok(inv)
+    }
+
+    /// The relay to join with: the host's, so the host can be found
+    /// (`own` for codes that do not say).
+    pub fn relay_for(&self, own: &Relay) -> Relay {
+        self.relay.clone().unwrap_or_else(|| own.clone())
     }
 }
 
@@ -346,19 +362,20 @@ impl Session {
     /// Host a session for `project`. Events start with [`Event::Ready`].
     pub fn host(relay: &Relay, name: &str, project: &str, wake: Waker) -> Result<Session, String> {
         let mode = relay.mode()?;
-        let uses_relay = *relay != Relay::Off;
+        let relay = relay.clone();
         let me_name = clean_name(name);
         let project = project.to_string();
         Self::start(Role::Host, mode, wake, move |ep, cmds, ev| {
-            host_main(ep, cmds, ev, me_name, project, uses_relay)
+            host_main(ep, cmds, ev, me_name, project, relay)
         })
     }
 
-    /// Join with an invite code. Events start with [`Event::Waiting`] or
+    /// Join with an invite code, through the relay the code names (`own`
+    /// when it names none). Events start with [`Event::Waiting`] or
     /// [`Event::Ended`].
-    pub fn join(relay: &Relay, name: &str, code: &str, wake: Waker) -> Result<Session, String> {
+    pub fn join(own: &Relay, name: &str, code: &str, wake: Waker) -> Result<Session, String> {
         let invite = Invite::decode(code)?;
-        let mode = relay.mode()?;
+        let mode = invite.relay_for(own).mode()?;
         let name = clean_name(name);
         Self::start(Role::Guest, mode, wake, move |ep, cmds, ev| {
             guest_main(ep, cmds, ev, name, invite)
@@ -448,9 +465,9 @@ async fn host_main(
     ev: Events,
     name: String,
     project: String,
-    uses_relay: bool,
+    relay: Relay,
 ) {
-    let online = if uses_relay {
+    let online = if relay != Relay::Off {
         tokio::time::timeout(Duration::from_secs(10), ep.online())
             .await
             .is_ok()
@@ -470,6 +487,7 @@ async fn host_main(
         secret: secret.clone(),
         project,
         host: name,
+        relay: Some(relay),
     };
     ev.send(Event::Ready {
         invite: invite.encode(),
@@ -928,6 +946,7 @@ mod tests {
             secret: new_secret(),
             project: "Paper".into(),
             host: "Alice".into(),
+            relay: None,
         };
         let code = inv.encode();
         assert!(code.starts_with(INVITE_PREFIX));
@@ -941,6 +960,53 @@ mod tests {
         assert!(Invite::decode("hello").is_err());
         assert!(Invite::decode("omatex-live:!!!").is_err());
         assert!(Invite::decode(&code[..code.len() - 5]).is_err());
+    }
+
+    #[test]
+    fn invites_tell_guests_which_relay_to_use() {
+        let addr = EndpointAddr::new(iroh::SecretKey::from_bytes(&[9u8; 32]).public());
+        let mut inv = Invite {
+            v: VERSION,
+            addr,
+            secret: new_secret(),
+            project: "Paper".into(),
+            host: "Alice".into(),
+            relay: Some(Relay::Custom("https://relay.example.org".into())),
+        };
+        let back = Invite::decode(&inv.encode()).unwrap();
+        assert_eq!(back, inv);
+        // The host's relay wins over the guest's own.
+        assert_eq!(
+            back.relay_for(&Relay::Public),
+            Relay::Custom("https://relay.example.org".into())
+        );
+        for r in [Relay::Public, Relay::Off] {
+            inv.relay = Some(r.clone());
+            assert_eq!(
+                Invite::decode(&inv.encode())
+                    .unwrap()
+                    .relay_for(&Relay::Off),
+                r
+            );
+        }
+        // A code from before relays were in it: the guest's own.
+        inv.relay = None;
+        let code = inv.encode();
+        let json = data_encoding::BASE64URL_NOPAD
+            .decode(code.strip_prefix(INVITE_PREFIX).unwrap().as_bytes())
+            .unwrap();
+        assert!(!String::from_utf8(json).unwrap().contains("relay"));
+        let own = Relay::Custom("https://mine.example.org".into());
+        assert_eq!(Invite::decode(&code).unwrap().relay_for(&own), own);
+        // A relay that is not an address is refused before joining.
+        inv.relay = Some(Relay::Custom("not a url".into()));
+        assert!(Invite::decode(&inv.encode()).unwrap_err().contains("relay"));
+    }
+
+    #[test]
+    fn the_host_puts_its_relay_in_the_invite() {
+        let (_h, invite) = host();
+        assert_eq!(Invite::decode(&invite).unwrap().relay, Some(Relay::Off));
     }
 
     #[test]

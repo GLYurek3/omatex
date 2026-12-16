@@ -52,12 +52,17 @@ pub struct Touched {
     pub blobs: BTreeSet<String>,
     /// Review entries (see [`LiveDoc::review_set`]).
     pub review: BTreeSet<String>,
+    /// Chat messages (see [`LiveDoc::chat_set`]).
+    pub chat: BTreeSet<String>,
 }
 
 impl Touched {
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.texts.is_empty() && self.blobs.is_empty() && self.review.is_empty()
+        self.texts.is_empty()
+            && self.blobs.is_empty()
+            && self.review.is_empty()
+            && self.chat.is_empty()
     }
 }
 
@@ -75,6 +80,8 @@ pub struct LiveDoc {
     blobs: MapRef,
     /// The review's tracked changes and comments: an entry per key.
     review: MapRef,
+    /// The chat: a message per key (its id).
+    chat: MapRef,
     outbox: Arc<Mutex<Vec<Vec<u8>>>>,
     touched: Arc<Mutex<Touched>>,
     /// Undo per file, with the text it was made for (a file made anew gets
@@ -98,6 +105,7 @@ impl LiveDoc {
         let eols = doc.get_or_insert_map("eols");
         let blobs = doc.get_or_insert_map("blobs");
         let review = doc.get_or_insert_map("review");
+        let chat = doc.get_or_insert_map("chat");
         let outbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let touched: Arc<Mutex<Touched>> = Arc::default();
         let remote = Origin::from(REMOTE);
@@ -141,29 +149,33 @@ impl LiveDoc {
         files.observe_deep("omatex-files", touch(touched.clone(), true));
         eols.observe_deep("omatex-eols", touch(touched.clone(), true));
         blobs.observe_deep("omatex-blobs", touch(touched.clone(), false));
-        {
-            let touched = touched.clone();
+        // Review entries and chat messages: keys whose values others set.
+        let keys = |touched: Arc<Mutex<Touched>>, chat: bool| {
             let remote = remote.clone();
-            review.observe_deep("omatex-review", move |txn, events| {
+            move |txn: &yrs::TransactionMut, events: &yrs::types::Events| {
                 if txn.origin() != Some(&remote) {
                     return;
                 }
                 let mut t = touched.lock().unwrap();
+                let set = if chat { &mut t.chat } else { &mut t.review };
                 for e in events.iter() {
                     if let Event::Map(m) = e {
                         for k in m.keys(txn).keys() {
-                            t.review.insert(k.to_string());
+                            set.insert(k.to_string());
                         }
                     }
                 }
-            });
-        }
+            }
+        };
+        review.observe_deep("omatex-review", keys(touched.clone(), false));
+        chat.observe_deep("omatex-chat", keys(touched.clone(), true));
         LiveDoc {
             doc,
             files,
             eols,
             blobs,
             review,
+            chat,
             outbox,
             touched,
             undo: HashMap::new(),
@@ -396,6 +408,32 @@ impl LiveDoc {
         self.review.remove(&mut txn, key).is_some()
     }
 
+    // ------------------------------------------------------------ chat
+
+    /// Every chat message's key.
+    pub fn chat_keys(&self) -> Vec<String> {
+        let txn = self.doc.transact();
+        self.chat.keys(&txn).map(str::to_string).collect()
+    }
+
+    pub fn chat_get(&self, key: &str) -> Option<String> {
+        match self.chat.get(&self.doc.transact(), key) {
+            Some(Out::Any(Any::String(s))) => Some(s.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Add a chat message (made here, or one we had that the session did
+    /// not). Returns whether it was new.
+    pub fn chat_set(&mut self, key: &str, value: &str) -> bool {
+        if self.chat.contains_key(&self.doc.transact(), key) {
+            return false;
+        }
+        let mut txn = self.doc.transact_mut();
+        self.chat.insert(&mut txn, key, Any::from(value));
+        true
+    }
+
     // ------------------------------------------------------------ anchors
 
     /// An anchor at `offset` (in units) in `path` that keeps to the text
@@ -571,6 +609,24 @@ mod tests {
         assert!(a.take_touched().review.contains("main.tex\0x1"));
         assert!(a.review_get("main.tex\0x1").is_none());
         assert!(a.review_keys().is_empty());
+    }
+
+    #[test]
+    fn chat_messages_travel_and_reach_whoever_joins_later() {
+        let (mut a, b) = pair(&[("main.tex", "abc")]);
+        assert!(a.chat_set("m1", "hello"));
+        // A message is never replaced.
+        assert!(!a.chat_set("m1", "changed"));
+        sync(&a, &b);
+        let t = b.take_touched();
+        assert_eq!(t.chat, BTreeSet::from(["m1".to_string()]));
+        assert!(t.review.is_empty() && t.texts.is_empty());
+        assert_eq!(b.chat_get("m1").as_deref(), Some("hello"));
+        // Our own messages are not "touched".
+        assert!(a.take_touched().chat.is_empty());
+        let c = LiveDoc::from_state(&a.state()).unwrap();
+        assert_eq!(c.chat_keys(), ["m1"]);
+        assert_eq!(c.chat_get("m1").as_deref(), Some("hello"));
     }
 
     #[test]

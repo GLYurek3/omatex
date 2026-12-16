@@ -196,7 +196,6 @@ enum Act {
         text: String,
     },
     DeleteMessage(String, String, String),
-    Mode(Mode),
 }
 
 /// One entry of the current file's column.
@@ -657,7 +656,6 @@ impl Workspace {
                         self.review_ui.touch();
                     }
                 }
-                Act::Mode(m) => self.review_set_mode(sh, m),
             }
         }
     }
@@ -690,14 +688,13 @@ impl Workspace {
             .values()
             .map(|f| f.threads.iter().filter(|t| t.resolved.is_some()).count())
             .sum();
-        // A narrow panel (a small window) has a shorter first tab.
-        let file_tab = if head.available_width() < 280.0 {
-            "File"
-        } else {
-            "Current file"
-        };
+        // A narrow panel (a small window, or beside the chat) has shorter
+        // tabs.
+        let w = head.available_width();
+        let file_tab = if w < 280.0 { "File" } else { "Current file" };
+        let all_tab = if w < 200.0 { "All" } else { "Overview" };
         head.horizontal(|ui| {
-            for (t, label) in [(Tab::File, file_tab), (Tab::Overview, "Overview")] {
+            for (t, label) in [(Tab::File, file_tab), (Tab::Overview, all_tab)] {
                 if ui
                     .selectable_label(self.review_ui.tab == t, label)
                     .clicked()
@@ -721,38 +718,17 @@ impl Workspace {
                 }
             });
         });
-        // The mode, as Overleaf's Editing / Reviewing / Viewing switch.
+        // The mode (switched in the top bar).
         head.horizontal(|ui| {
-            let mode = self.review.mode;
-            let (text, color) = match mode {
+            let (text, color) = match self.review.mode {
                 Mode::Editing => ("Track changes is off", c.dim),
                 Mode::Reviewing => ("Track changes is on", c.success),
                 Mode::Viewing => ("Viewing: read-only", c.warning),
             };
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(format!("{} ⏷", mode.label()), |ui| {
-                    for m in Mode::ALL {
-                        let tip = match m {
-                            Mode::Reviewing => format!("{} (Ctrl+Shift+A)", m.hint()),
-                            _ => m.hint().to_string(),
-                        };
-                        if ui
-                            .selectable_label(mode == m, m.label())
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            acts.push(Act::Mode(m));
-                            ui.close();
-                        }
-                    }
-                })
-                .response
-                .on_hover_text("Editing, Reviewing (track changes) or Viewing");
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let l = egui::Label::new(RichText::new(text).small().color(color));
-                    ui.add(l.truncate());
-                });
-            });
+            let l = egui::Label::new(RichText::new(text).small().color(color));
+            ui.add(l.truncate()).on_hover_text(
+                "Switch between Editing, Reviewing and Viewing in the top bar (Ctrl+Shift+A turns tracking on or off)",
+            );
         });
         head.add_space(2.0);
         head.separator();
@@ -1355,8 +1331,7 @@ fn thread_card(
             let mut cancel = false;
             if let Some((_, _, text)) = &mut st.editing {
                 let id = egui::Id::unique(("review-edit", &m.id));
-                let enter = ui.memory(|mem| mem.has_focus(id))
-                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+                let enter = plain_enter(ui, id);
                 let r = ui.add(
                     egui::TextEdit::multiline(text)
                         .id(id)
@@ -1398,8 +1373,7 @@ fn thread_card(
     let draft = st.replies.entry(t.id.clone()).or_default();
     if focused || !draft.is_empty() {
         let id = egui::Id::unique(("review-reply", &t.id));
-        let enter = ui.memory(|mem| mem.has_focus(id))
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let enter = plain_enter(ui, id);
         ui.add(
             egui::TextEdit::multiline(draft)
                 .id(id)
@@ -1464,11 +1438,34 @@ fn selection_card(
     }
 }
 
+/// Enter alone was pressed in the text box `id` (taken, so it adds no
+/// line break). Shift+Enter is left to the box: a new line. egui's
+/// `consume_key` would take it too, as it ignores Shift.
+pub(super) fn plain_enter(ui: &egui::Ui, id: egui::Id) -> bool {
+    if !ui.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    ui.input_mut(|i| {
+        let before = i.events.len();
+        i.events.retain(|e| {
+            !matches!(
+                e,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.is_none()
+            )
+        });
+        i.events.len() != before
+    })
+}
+
 fn composer_card(ui: &mut egui::Ui, c: &Colors, st: &mut ReviewUi, acts: &mut Vec<Act>) {
     let Some(k) = &mut st.composer else { return };
     let id = egui::Id::unique("review-compose");
-    let enter = ui.memory(|mem| mem.has_focus(id))
-        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let enter = plain_enter(ui, id);
     let esc = ui.memory(|mem| mem.has_focus(id))
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     let r = ui.add(
