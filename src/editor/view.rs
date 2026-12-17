@@ -21,6 +21,8 @@ struct WrapCache {
     /// `row_prefix[l]` = index of the first display row of line `l`;
     /// the last element is the total row count.
     row_prefix: Vec<usize>,
+    /// The longest line, in characters.
+    widest: usize,
 }
 
 struct HlCache {
@@ -33,11 +35,15 @@ pub struct EditorView {
     wrap: Option<WrapCache>,
     hl: Option<HlCache>,
     scroll_y: f32,
+    /// How far the text is scrolled sideways; only when lines don't wrap.
+    scroll_x: f32,
     last_cursor: Pos,
     last_version: u64,
     pending_scroll_to: Option<ScrollTo>,
     request_focus: bool,
     dragging_scrollbar: bool,
+    /// The horizontal scrollbar is being dragged.
+    dragging_hbar: bool,
     /// Rows per screen, as of the last frame.
     pub view_rows: usize,
     /// Compile diagnostics by line: (is_error, message).
@@ -117,11 +123,13 @@ impl EditorView {
             wrap: None,
             hl: None,
             scroll_y: 0.0,
+            scroll_x: 0.0,
             last_cursor: Pos::default(),
             last_version: 0,
             pending_scroll_to: None,
             request_focus: true,
             dragging_scrollbar: false,
+            dragging_hbar: false,
             view_rows: 40,
             marks: Default::default(),
             menu_top: 0,
@@ -157,6 +165,7 @@ impl EditorView {
     /// Reset scroll for a newly opened buffer, centering the cursor.
     pub fn reset(&mut self) {
         self.scroll_y = 0.0;
+        self.scroll_x = 0.0;
         self.wrap = None;
         self.hl = None;
         self.pending_scroll_to = Some(ScrollTo::Center);
@@ -336,8 +345,10 @@ impl EditorView {
         let mut starts = Vec::with_capacity(buf.line_count());
         let mut row_prefix = Vec::with_capacity(buf.line_count() + 1);
         let mut rows = 0;
+        let mut widest = 0;
         for l in 0..buf.line_count() {
             row_prefix.push(rows);
+            widest = widest.max(buf.line_len(l));
             let s = if wrap {
                 wrap_starts(buf.line(l), cols)
             } else {
@@ -353,6 +364,7 @@ impl EditorView {
             wrap,
             starts,
             row_prefix,
+            widest,
         });
     }
 
@@ -592,7 +604,7 @@ impl EditorView {
             let (line, seg) = this.line_of_row(row);
             let (galley, s, e) = this.row_galley(ui, buf, line, seg, &font, c);
             let idx = galley
-                .cursor_from_pos(egui::vec2(p.x - text_x0, row_h * 0.5))
+                .cursor_from_pos(egui::vec2(p.x - text_x0 + this.scroll_x, row_h * 0.5))
                 .index
                 .0;
             let col = (s + idx).min(e);
@@ -604,6 +616,26 @@ impl EditorView {
         );
         let pointer = ui.input(|i| i.pointer.interact_pos());
         let on_scrollbar = pointer.is_some_and(|p| scrollbar_rect.contains(p));
+        // Unwrapped lines can be wider than the view: they scroll sideways,
+        // with a scrollbar along the bottom of the text.
+        let nowrap = !vim.opts.wrap;
+        if !nowrap {
+            self.scroll_x = 0.0;
+            self.dragging_hbar = false;
+        }
+        let text_w = (rect.right() - scrollbar_w - pad - text_x0).max(char_w);
+        let content_w = (self.wrap.as_ref().unwrap().widest as f32 + 2.0) * char_w;
+        let hbar_shown = nowrap && content_w > text_w;
+        let hbar_rect = Rect::from_min_max(
+            egui::pos2(rect.left() + gutter_w, rect.bottom() - scrollbar_w),
+            egui::pos2(rect.right() - scrollbar_w, rect.bottom()),
+        );
+        let on_hbar = hbar_shown && pointer.is_some_and(|p| hbar_rect.contains(p));
+        // Where a click places the cursor: not on either scrollbar.
+        let mut text_rect = text_area(rect, scrollbar_w);
+        if hbar_shown {
+            text_rect.max.y = hbar_rect.top();
+        }
         // The completion menu sits on top of the text. A press that starts on
         // it belongs to the menu, even if the pointer moves a little before
         // the button is released (egui then sees a drag, which would
@@ -641,9 +673,12 @@ impl EditorView {
         }
         if resp.drag_started() && on_scrollbar && !blocked {
             self.dragging_scrollbar = true;
+        } else if resp.drag_started() && on_hbar && !blocked {
+            self.dragging_hbar = true;
         }
         if !ui.input(|i| i.pointer.primary_down()) {
             self.dragging_scrollbar = false;
+            self.dragging_hbar = false;
         }
         let content_h = total_rows as f32 * row_h;
         let max_scroll = (content_h - rect.height() * 0.5).max(0.0);
@@ -652,10 +687,14 @@ impl EditorView {
                 let frac = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
                 self.scroll_y = (frac * content_h - rect.height() * 0.5).clamp(0.0, max_scroll);
             }
+        } else if self.dragging_hbar {
+            if let Some(p) = pointer {
+                let frac = ((p.x - hbar_rect.left()) / hbar_rect.width()).clamp(0.0, 1.0);
+                self.scroll_x = frac * content_w - text_w * 0.5;
+            }
         } else if !self.menu_press
             && !blocked
-            && let Some(p) =
-                pointer.filter(|p| text_area(rect, scrollbar_w).contains(*p) || resp.dragged())
+            && let Some(p) = pointer.filter(|p| text_rect.contains(*p) || resp.dragged())
         {
             if resp.double_clicked() {
                 let pos = pos_at(self, ui, buf, p);
@@ -685,7 +724,7 @@ impl EditorView {
         if !blocked
             && !self.menu_press
             && resp.secondary_clicked()
-            && let Some(p) = pointer.filter(|p| text_area(rect, scrollbar_w).contains(*p))
+            && let Some(p) = pointer.filter(|p| text_rect.contains(*p))
         {
             let pos = pos_at(self, ui, buf, p);
             if vim.open_spell_menu(buf, pos, true) {
@@ -712,9 +751,13 @@ impl EditorView {
             }
         } else if resp.hovered() || resp.dragged() {
             self.menu_scroll = 0.0;
-            let dy = ui.input(|i| i.smooth_scroll_delta.y);
-            if dy != 0.0 && !ui.input(|i| i.modifiers.command) {
+            let (dx, dy) = ui.input(|i| (i.smooth_scroll_delta.x, i.smooth_scroll_delta.y));
+            if !ui.input(|i| i.modifiers.command) {
                 self.scroll_y -= dy;
+                // Sideways: a tilting wheel, a touchpad, or Shift+wheel.
+                if nowrap {
+                    self.scroll_x -= dx;
+                }
             }
         }
 
@@ -733,6 +776,9 @@ impl EditorView {
         // ---------------- keep the cursor visible
         let cursor_row = self.row_of(vim.cursor);
         let cur_y = cursor_row as f32 * row_h;
+        let follow = self.pending_scroll_to.is_some()
+            || vim.cursor != self.last_cursor
+            || buf.version() != self.last_version;
         if let Some(to) = self.pending_scroll_to.take() {
             self.scroll_y = match to {
                 ScrollTo::Top => cur_y,
@@ -751,6 +797,24 @@ impl EditorView {
         self.last_cursor = vim.cursor;
         self.last_version = buf.version();
         self.scroll_y = self.scroll_y.clamp(0.0, max_scroll.max(0.0));
+        if nowrap {
+            // The cursor's place on its line (a line is one row here).
+            let cur = vim.cursor;
+            let (g, s, e) = self.row_galley(ui, buf, cur.line, 0, &font, c);
+            let cur_x = Self::x_of(&g, cur.col.saturating_sub(s).min(e - s));
+            let margin = (4.0 * char_w).min(text_w * 0.25);
+            if follow {
+                if cur_x < self.scroll_x + margin {
+                    self.scroll_x = cur_x - margin;
+                } else if cur_x + char_w > self.scroll_x + text_w - margin {
+                    self.scroll_x = cur_x + char_w - text_w + margin;
+                }
+            }
+            // Wide characters can make a line longer than its length says:
+            // the cursor can always be reached.
+            let max_x = (content_w - text_w).max(cur_x + char_w + margin - text_w);
+            self.scroll_x = self.scroll_x.clamp(0.0, max_x.max(0.0));
+        }
         let first_row = (self.scroll_y / row_h).floor() as usize;
         let top_line = self.line_of_row(first_row).0;
         vim.set_viewport(top_line, view_rows, if vim.opts.wrap { cols } else { 0 });
@@ -761,11 +825,18 @@ impl EditorView {
         let gutter =
             Rect::from_min_max(rect.min, egui::pos2(rect.left() + gutter_w, rect.bottom()));
         painter.rect_filled(gutter, 0.0, c.panel);
+        // The text, scrolled sideways: it slides under the line numbers, and
+        // so does everything drawn with it (cursors, selections, marks).
+        let tx = text_x0 - self.scroll_x;
+        let tp = painter.with_clip_rect(
+            Rect::from_min_max(egui::pos2(gutter.right(), rect.top()), rect.right_bottom())
+                .intersect(painter.clip_rect()),
+        );
         // Where typing breaks lines (`textwidth`).
         let tw = vim.opts.textwidth;
         if tw > 0 {
-            let x = text_x0 + tw as f32 * char_w;
-            if x < rect.right() - scrollbar_w {
+            let x = tx + tw as f32 * char_w;
+            if x > gutter.right() && x < rect.right() - scrollbar_w {
                 painter.vline(
                     x.round() + 0.5,
                     rect.y_range(),
@@ -913,8 +984,8 @@ impl EditorView {
                 if a >= b {
                     return None;
                 }
-                let x0 = text_x0 + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
-                let x_end = text_x0 + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
+                let x0 = tx + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
+                let x_end = tx + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
                 Some((x0, if b > e { x_end + char_w * 0.5 } else { x_end }))
             };
             for m in &self.review {
@@ -926,7 +997,7 @@ impl EditorView {
                     (ReviewKind::Comment, f) => (c.warning, if f { 0.38 } else { 0.18 }),
                     (_, f) => (m.color, if f { 0.34 } else { 0.16 }),
                 };
-                painter.rect_filled(
+                tp.rect_filled(
                     Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + row_h)),
                     0.0,
                     color.gamma_multiply(a),
@@ -941,10 +1012,10 @@ impl EditorView {
                     let b = text[..m.end()].chars().count().max(a + 1);
                     let (a2, b2) = (a.max(s), b.min(e));
                     if a2 < b2 || (a2 == b2 && a == b && a >= s && a < e.max(s + 1)) {
-                        let x0 = text_x0 + Self::x_of(&galley, a2 - s);
-                        let x1 = (text_x0 + Self::x_of(&galley, (b2 - s).min(e - s)))
-                            .max(x0 + char_w * 0.5);
-                        painter.rect_filled(
+                        let x0 = tx + Self::x_of(&galley, a2 - s);
+                        let x1 =
+                            (tx + Self::x_of(&galley, (b2 - s).min(e - s))).max(x0 + char_w * 0.5);
+                        tp.rect_filled(
                             Rect::from_min_max(
                                 egui::pos2(x0, y + 1.0),
                                 egui::pos2(x1, y + row_h - 1.0),
@@ -982,11 +1053,11 @@ impl EditorView {
                 };
                 let empty_line = a == b && a == s && buf.line_len(line) == 0;
                 if a < b || (empty_line && sel.block.is_none()) {
-                    let x0 = text_x0 + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
-                    let x_end = text_x0 + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
+                    let x0 = tx + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
+                    let x_end = tx + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
                     // Past-the-end selects the line break: show one cell.
                     let x1 = if b > e { x_end + char_w } else { x_end };
-                    painter.rect_filled(
+                    tp.rect_filled(
                         Rect::from_min_max(
                             egui::pos2(x0, y),
                             egui::pos2(x1.max(x0 + 2.0), y + row_h),
@@ -1012,17 +1083,17 @@ impl EditorView {
                 if a >= b {
                     continue;
                 }
-                let x0 = text_x0 + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
-                let x_end = text_x0 + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
+                let x0 = tx + Self::x_of(&galley, a.saturating_sub(s).min(e - s));
+                let x_end = tx + Self::x_of(&galley, b.saturating_sub(s).min(e - s));
                 let x1 = if b > e { x_end + char_w } else { x_end };
-                painter.rect_filled(
+                tp.rect_filled(
                     Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + row_h)),
                     0.0,
                     rc.color.gamma_multiply(0.25),
                 );
             }
 
-            painter.galley(egui::pos2(text_x0, gy), galley.clone(), c.fg);
+            tp.galley(egui::pos2(tx, gy), galley.clone(), c.fg);
 
             // Tracked insertions are underlined; deletions get a marker
             // where the text was, and show it on hover.
@@ -1030,7 +1101,7 @@ impl EditorView {
                 match m.kind {
                     ReviewKind::Insert => {
                         if let Some((x0, x1)) = span(m) {
-                            painter.line_segment(
+                            tp.line_segment(
                                 [
                                     egui::pos2(x0, y + row_h - 1.5),
                                     egui::pos2(x1, y + row_h - 1.5),
@@ -1047,9 +1118,9 @@ impl EditorView {
                         if !here {
                             continue;
                         }
-                        let x = text_x0 + Self::x_of(&galley, (p.col - s).min(e - s));
+                        let x = tx + Self::x_of(&galley, (p.col - s).min(e - s));
                         let w = if m.focused { 2.5 } else { 1.5 };
-                        painter.rect_filled(
+                        tp.rect_filled(
                             Rect::from_min_size(
                                 egui::pos2(x - w * 0.5, y + 1.0),
                                 egui::vec2(w, row_h - 2.0),
@@ -1060,7 +1131,7 @@ impl EditorView {
                         // A flag on top, so it does not look like the
                         // mouse's I-beam.
                         let t = (row_h * 0.26).clamp(3.5, 7.0);
-                        painter.add(egui::Shape::convex_polygon(
+                        tp.add(egui::Shape::convex_polygon(
                             vec![
                                 egui::pos2(x - t, y + 1.0),
                                 egui::pos2(x + t, y + 1.0),
@@ -1073,7 +1144,9 @@ impl EditorView {
                             egui::pos2(x - t - 1.0, y),
                             egui::pos2(x + t + 1.0, y + row_h),
                         );
-                        if !m.tip.is_empty() && ui.rect_contains_pointer(hit) {
+                        if !m.tip.is_empty()
+                            && ui.rect_contains_pointer(hit.intersect(tp.clip_rect()))
+                        {
                             egui::Tooltip::always_open(
                                 ui.ctx().clone(),
                                 ui.layer_id(),
@@ -1113,8 +1186,8 @@ impl EditorView {
                     if typing {
                         continue;
                     }
-                    let x0 = text_x0 + Self::x_of(&galley, a2 - s);
-                    let x1 = text_x0 + Self::x_of(&galley, b2 - s);
+                    let x0 = tx + Self::x_of(&galley, a2 - s);
+                    let x1 = tx + Self::x_of(&galley, b2 - s);
                     let base = y + row_h - 2.5;
                     let step = 2.0;
                     let mut pts = Vec::new();
@@ -1126,7 +1199,7 @@ impl EditorView {
                         up = !up;
                     }
                     pts.push(egui::pos2(x1, if up { base - 1.2 } else { base + 1.2 }));
-                    painter.add(egui::Shape::line(pts, Stroke::new(1.2, c.error)));
+                    tp.add(egui::Shape::line(pts, Stroke::new(1.2, c.error)));
                 }
             }
             if let Some((ml, mc)) = spell_menu_at
@@ -1134,7 +1207,7 @@ impl EditorView {
                 && mc >= s
                 && (mc < e || (is_last_seg && mc <= e))
             {
-                spell_anchor = Some((text_x0 + Self::x_of(&galley, mc - s), y));
+                spell_anchor = Some((tx + Self::x_of(&galley, mc - s), y));
             }
 
             // Cursor
@@ -1143,7 +1216,7 @@ impl EditorView {
                 cur.line == line && cur.col >= s && (cur.col < e || (is_last_seg && cur.col >= e));
             if on_this_row && mode != Mode::Command {
                 let idx = cur.col - s;
-                let x = text_x0 + Self::x_of(&galley, idx.min(e - s));
+                let x = tx + Self::x_of(&galley, idx.min(e - s));
                 cursor_xy = Some((x, y));
                 let ch = buf.char_at(cur);
                 let w = ch
@@ -1155,7 +1228,7 @@ impl EditorView {
                     .max(char_w * 0.5);
                 let blink_on = true;
                 if !focused || !active {
-                    painter.rect_stroke(
+                    tp.rect_stroke(
                         Rect::from_min_size(egui::pos2(x, y + 1.0), egui::vec2(w, row_h - 2.0)),
                         0.0,
                         Stroke::new(1.0, c.faint),
@@ -1164,7 +1237,7 @@ impl EditorView {
                 } else if blink_on {
                     match mode {
                         Mode::Insert => {
-                            painter.rect_filled(
+                            tp.rect_filled(
                                 Rect::from_min_size(
                                     egui::pos2(x - 1.0, y + 1.0),
                                     egui::vec2(2.0, row_h - 2.0),
@@ -1174,7 +1247,7 @@ impl EditorView {
                             );
                         }
                         Mode::Replace => {
-                            painter.rect_filled(
+                            tp.rect_filled(
                                 Rect::from_min_size(
                                     egui::pos2(x, y + row_h - 3.0),
                                     egui::vec2(w, 2.5),
@@ -1196,11 +1269,11 @@ impl EditorView {
                                     egui::vec2(w, row_h - 2.0),
                                 )
                             };
-                            painter.rect_filled(r, 0.0, c.accent);
+                            tp.rect_filled(r, 0.0, c.accent);
                             if let Some(ch) = ch.filter(|ch| !ch.is_whitespace())
                                 && !pending
                             {
-                                painter.text(
+                                tp.text(
                                     egui::pos2(x, gy),
                                     egui::Align2::LEFT_TOP,
                                     ch.to_string(),
@@ -1220,8 +1293,8 @@ impl EditorView {
                 if !here {
                     continue;
                 }
-                let x = text_x0 + Self::x_of(&galley, (p.col - s).min(e - s));
-                painter.rect_filled(
+                let x = tx + Self::x_of(&galley, (p.col - s).min(e - s));
+                tp.rect_filled(
                     Rect::from_min_size(egui::pos2(x - 1.0, y), egui::vec2(2.0, row_h)),
                     0.0,
                     rc.color,
@@ -1246,8 +1319,8 @@ impl EditorView {
                 at.y + row_h
             };
             let r = Rect::from_min_size(egui::pos2(at.x, top), size);
-            painter.rect_filled(r, 2.0, color);
-            painter.galley(r.min + egui::vec2(3.0, 1.0), g, c.bg);
+            tp.rect_filled(r, 2.0, color);
+            tp.galley(r.min + egui::vec2(3.0, 1.0), g, c.bg);
         }
 
         // Scrollbar
@@ -1260,6 +1333,22 @@ impl EditorView {
                 egui::vec2(track.width(), frac_h * track.height()),
             );
             let col = if self.dragging_scrollbar || on_scrollbar {
+                c.accent
+            } else {
+                c.border
+            };
+            painter.rect_filled(thumb, 3.0, col);
+        }
+        if hbar_shown {
+            let track = hbar_rect.shrink2(egui::vec2(2.0, 2.0));
+            let total = content_w.max(self.scroll_x + text_w);
+            let frac_w = (text_w / total).clamp(0.05, 1.0);
+            let frac_x = self.scroll_x / total;
+            let thumb = Rect::from_min_size(
+                egui::pos2(track.left() + frac_x * track.width(), track.top()),
+                egui::vec2(frac_w * track.width(), track.height()),
+            );
+            let col = if self.dragging_hbar || on_hbar {
                 c.accent
             } else {
                 c.border
@@ -2353,5 +2442,218 @@ mod plain_key_tests {
                 Key::Ctrl('n'),
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod sideways_tests {
+    //! With wrapping off, long lines scroll sideways: with the cursor, the
+    //! wheel and the scrollbar, and clicks land on the text shown.
+    use super::*;
+    use crate::theme::Palette;
+
+    struct Rig {
+        ctx: egui::Context,
+        view: EditorView,
+        vim: Vim,
+        buf: Buffer,
+        colors: Colors,
+        time: f64,
+    }
+
+    const W: f32 = 900.0;
+    const H: f32 = 700.0;
+
+    impl Rig {
+        fn new(text: &str, wrap: bool) -> Self {
+            let mut vim = Vim::new();
+            vim.opts.unnamedplus = false;
+            vim.opts.wrap = wrap;
+            let mut rig = Rig {
+                ctx: egui::Context::default(),
+                view: EditorView::new(Id::unique("editor")),
+                vim,
+                buf: Buffer::from_str(text),
+                colors: Colors::from_palette(&Palette::fallback()),
+                time: 0.0,
+            };
+            for _ in 0..3 {
+                rig.frame(vec![]);
+            }
+            rig
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.016;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(W, H))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let (view, vim, buf, c) = (&mut self.view, &mut self.vim, &mut self.buf, &self.colors);
+            let mut out = self.ctx.run_ui(input, |ui| {
+                view.show(ui, buf, vim, c, 14.0, true);
+            });
+            out.textures_delta.clear();
+        }
+
+        fn keys(&mut self, s: &str) {
+            for ch in s.chars() {
+                self.vim
+                    .handle_key(&mut self.buf, Key::Char(ch), &mut || None);
+            }
+            self.frame(vec![]);
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![press(true)]);
+            self.frame(vec![press(false)]);
+            self.frame(vec![]);
+        }
+
+        /// Turns the wheel sideways (as Shift+wheel or a touchpad does)
+        /// with the pointer at `pos`, and lets the smoothing run out.
+        fn wheel_sideways(&mut self, pos: Pos2, notches: f32) {
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(notches, 0.0),
+                modifiers: Default::default(),
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            }]);
+            for _ in 0..60 {
+                self.frame(vec![]);
+            }
+        }
+
+        fn char_w(&self) -> f32 {
+            self.ctx
+                .fonts_mut(|f| f.glyph_width(&FontId::monospace(14.0), 'M'))
+        }
+
+        /// A point on the first line, `x` from the left of the window.
+        fn on_first_line(&self, x: f32) -> Pos2 {
+            egui::pos2(x, self.view.top + self.view.row_h_for_tests() * 0.5)
+        }
+    }
+
+    fn long_line() -> String {
+        let words: Vec<String> = (0..80).map(|i| format!("w{i:02}")).collect();
+        format!("{}\nshort\n", words.join(" "))
+    }
+
+    #[test]
+    fn the_view_follows_the_cursor_along_a_long_line() {
+        let mut rig = Rig::new(&long_line(), false);
+        assert_eq!(rig.view.scroll_x, 0.0);
+        rig.keys("$");
+        let end = rig.buf.line_len(0) - 1;
+        assert_eq!(rig.vim.cursor, Pos::new(0, end));
+        assert!(
+            rig.view.scroll_x > 0.0,
+            "the end of the line is out of sight"
+        );
+        // The cursor is in sight, near the right edge.
+        let shown_at = end as f32 * rig.char_w() - rig.view.scroll_x;
+        assert!(
+            shown_at > W * 0.5 && shown_at < W,
+            "the cursor is at {shown_at}"
+        );
+        rig.keys("0");
+        assert_eq!(rig.view.scroll_x, 0.0, "back at the start of the line");
+        // Going down to a short line brings its text back into view.
+        rig.keys("$j");
+        assert_eq!(rig.vim.cursor.line, 1);
+        assert_eq!(rig.view.scroll_x, 0.0);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_sideways_and_clicks_land_on_the_text_shown() {
+        let mut rig = Rig::new(&long_line(), false);
+        let p = rig.on_first_line(400.0);
+        rig.click(p);
+        let before = rig.vim.cursor;
+        assert_eq!(before.line, 0);
+        // The wheel moves the text, not the cursor.
+        rig.wheel_sideways(p, -4.0);
+        let dx = rig.view.scroll_x;
+        assert!(dx > 0.0, "the wheel scrolled sideways");
+        assert_eq!(rig.vim.cursor, before);
+        // The same spot now shows text further along the line.
+        rig.click(p);
+        let moved = (dx / rig.char_w()).round() as usize;
+        let col = rig.vim.cursor.col;
+        assert!(
+            col.abs_diff(before.col + moved) <= 1,
+            "clicked column {col}, expected about {}",
+            before.col + moved
+        );
+        // A click must not scroll the view back.
+        assert_eq!(rig.view.scroll_x, dx);
+    }
+
+    #[test]
+    fn the_scrollbar_drags_and_clicks_on_it_leave_the_cursor() {
+        let mut rig = Rig::new(&long_line(), false);
+        let cursor = rig.vim.cursor;
+        // The bar runs along the bottom of the text.
+        let y = rig.view.top + (H - rig.view.top) - 4.0;
+        let x0 = W * 0.2;
+        rig.click(egui::pos2(x0, y));
+        assert_eq!(
+            rig.vim.cursor, cursor,
+            "a click on the bar moved the cursor"
+        );
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        let start = egui::pos2(x0, y);
+        let end = egui::pos2(W - 40.0, y);
+        rig.frame(vec![egui::Event::PointerMoved(start)]);
+        rig.frame(vec![press(start, true)]);
+        for k in 1..=10 {
+            let p = start + (end - start) * (k as f32 / 10.0);
+            rig.frame(vec![egui::Event::PointerMoved(p)]);
+        }
+        rig.frame(vec![press(end, false)]);
+        rig.frame(vec![]);
+        assert!(
+            rig.view.scroll_x > 0.0,
+            "dragging the bar scrolled the text"
+        );
+        assert_eq!(rig.vim.cursor, cursor, "dragging the bar moved the cursor");
+    }
+
+    #[test]
+    fn wrapped_lines_never_scroll_sideways() {
+        let mut rig = Rig::new(&long_line(), true);
+        rig.keys("$");
+        assert_eq!(rig.view.scroll_x, 0.0);
+        let p = rig.on_first_line(400.0);
+        rig.wheel_sideways(p, -4.0);
+        assert_eq!(rig.view.scroll_x, 0.0);
+    }
+
+    #[test]
+    fn turning_wrapping_on_brings_the_text_back() {
+        let mut rig = Rig::new(&long_line(), false);
+        rig.keys("$");
+        assert!(rig.view.scroll_x > 0.0);
+        rig.vim.opts.wrap = true;
+        rig.frame(vec![]);
+        assert_eq!(rig.view.scroll_x, 0.0);
     }
 }

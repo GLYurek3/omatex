@@ -125,7 +125,7 @@ The editor uses its own Vim engine. It supports:
   - `:chat` opens or closes the chat.
   - `:review` opens or closes the review panel; `:review comment` comments on the selection, `:review track` turns track changes on and off, and `:review editing`, `:review reviewing`, `:review viewing` pick the mode.
   - `:Format` (also `:fmt`) formats the file; with a range, such as `:'<,'>Format`, it only re-indents those lines.
-  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, `sw=N` and `tw=N` (break lines past column N while typing; 0 is off).
+  - `:set` supports `nu`, `rnu`, `wrap`, `et`, `hls`, `ap` (auto-closing brackets), `ac` (suggestions while typing), `spell`, each with a `no…` form, `sw=N` and `tw=N` (break lines past column N while typing; 0 is off). With `nowrap` (or **Wrap long lines** off in Settings), long lines run off to the right and scroll sideways: the view follows the cursor, and Shift+wheel, a touchpad or the scrollbar along the bottom scroll it.
 - **Clipboard:**
   - Yank and put use the system clipboard (`unnamedplus`, via `wl-copy`/`wl-paste`). You can turn this off in Settings.
   - `Ctrl+V` pastes in insert mode and on the command line; in normal mode it starts a block selection. `Ctrl+Shift+V` pastes anywhere.
