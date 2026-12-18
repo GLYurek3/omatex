@@ -1797,6 +1797,9 @@ impl Workspace {
             if win_w > 0.0 {
                 self.right_frac = Some(resp.response.rect.width() / win_w);
             }
+            if layout == Layout::Split && self.right == RightPane::Pdf {
+                self.sync_arrow(&ctx, &c, resp.response.rect);
+            }
         }
 
         // ---------------------------------------------------------------- PDF only
@@ -1936,7 +1939,7 @@ impl Workspace {
                     self.compile_due = Some(Instant::now() + Duration::from_millis(1500));
                 }
             }
-            // Double-clicking the text shows it in the PDF, as Show in PDF
+            // Double-clicking the text shows it in the PDF, as the arrow
             // does, when the PDF is on screen (beside the editor or in its own
             // window). Quietly: a word is selected either way.
             if double_clicked && (layout == Layout::PdfWindow || self.pdf_on_screen(layout)) {
@@ -2822,25 +2825,55 @@ impl Workspace {
         let detached = layout == Layout::PdfWindow;
         egui::Panel::top("pdf-tools").frame(egui::Frame::new().fill(c.panel).inner_margin(egui::Margin::symmetric(8, 4))).show(ui, |ui| {
             ui.horizontal(|ui| {
-                // Compiling sits above the PDF, as in Overleaf. A narrow pane
-                // gets icons.
-                let compact = ui.available_width() < 600.0;
-                // Very narrow: no page number or zoom percentage.
-                let tiny = ui.available_width() < 400.0;
-                self.compile_group(ui, sh, c, compact, false);
-                ui.separator();
-                if detached && ui.button(if compact { "⇤" } else { "⇤ Dock" }).on_hover_text("Put the PDF back beside the editor and close this window").clicked() {
-                    want = Some(Layout::Split);
-                }
-                if ui.button(if compact { "⇥" } else { "⇥ Show in PDF" }).on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-clicking the text does it too, and double-clicking the PDF jumps back to the code.").clicked() {
-                    self.forward_sync(false);
+                // Compiling sits above the PDF, as in Overleaf. When the pane
+                // gets narrow, Dock turns into an icon first, then the page
+                // number and zoom go; Recompile turns into an icon last.
+                let zoom = format!("{:.0}%", self.pdf.zoom * 100.0);
+                let page = format!("{} / {}", self.pdf.current_page(), self.pdf.page_count());
+                let dock_label = |compact: bool| if compact { "⇤" } else { "⇤ Dock" };
+                let need = |ui: &egui::Ui, rec: bool, compact: bool, tiny: bool| {
+                    let gap = ui.spacing().item_spacing.x;
+                    let mut w = self.compile_group_w(ui, rec)
+                        + bars::button_w(ui, "+")
+                        + bars::button_w(ui, "-")
+                        + bars::button_w(ui, "Fit");
+                    if detached {
+                        w += bars::separator_w(ui) + bars::button_w(ui, dock_label(compact));
+                    }
+                    if !tiny {
+                        w += bars::text_w(ui, &zoom, egui::TextStyle::Small) + gap;
+                        if self.pdf.has_pdf() {
+                            w += bars::text_w(ui, &page, egui::TextStyle::Small) + gap;
+                        }
+                    }
+                    w
+                };
+                let room = ui.available_width();
+                let (rec_compact, compact, tiny) = [
+                    (false, false, false),
+                    (false, true, false),
+                    (false, true, true),
+                ]
+                .into_iter()
+                .find(|&(r, d, t)| need(ui, r, d, t) <= room)
+                .unwrap_or((true, true, true));
+                self.compile_group(ui, sh, c, rec_compact, false);
+                if detached {
+                    ui.separator();
+                    if ui
+                        .button(dock_label(compact))
+                        .on_hover_text("Put the PDF back beside the editor and close this window")
+                        .clicked()
+                    {
+                        want = Some(Layout::Split);
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("+").on_hover_text("Zoom in (Ctrl+scroll)").clicked() {
                         self.pdf.zoom_in();
                     }
                     if !tiny {
-                        ui.label(RichText::new(format!("{:.0}%", self.pdf.zoom * 100.0)).small().color(c.dim));
+                        ui.label(RichText::new(zoom).small().color(c.dim));
                     }
                     if ui.small_button("-").on_hover_text("Zoom out").clicked() {
                         self.pdf.zoom_out();
@@ -2849,7 +2882,7 @@ impl Workspace {
                         self.pdf.zoom = 1.0;
                     }
                     if self.pdf.has_pdf() && !tiny {
-                        ui.label(RichText::new(format!("{} / {}", self.pdf.current_page(), self.pdf.page_count())).small().color(c.dim));
+                        ui.label(RichText::new(page).small().color(c.dim));
                     }
                 });
             });
@@ -2920,6 +2953,33 @@ impl Workspace {
 
     /// Show the cursor's line in the PDF. `quiet`: say nothing when that
     /// line has no place in the PDF (a double-click in the preamble).
+    /// Show in PDF, as in Overleaf: a small arrow on the line between the
+    /// editor and the PDF, under the PDF's toolbar.
+    fn sync_arrow(&mut self, ctx: &egui::Context, c: &Colors, pdf: egui::Rect) {
+        let size = egui::vec2(24.0, 22.0);
+        let at = egui::pos2(pdf.left() - size.x / 2.0, pdf.top() + 52.0);
+        let clicked = egui::Area::new(egui::Id::unique("ws-sync-arrow"))
+            .order(egui::Order::Middle)
+            .fixed_pos(at)
+            .show(ctx, |ui| {
+                let btn = egui::Button::new(RichText::new("→").strong().color(c.fg))
+                    .fill(c.panel)
+                    .corner_radius(size.y / 2.0)
+                    .min_size(size);
+                ui.add(btn)
+                    .on_hover_text(
+                        "Show in PDF: where the cursor is (SyncTeX)\nDouble-clicking the text does it too; double-click the PDF to jump back to the code",
+                    )
+                    .clicked()
+            })
+            .inner;
+        if clicked {
+            // The keyboard stays with the text, as in Overleaf.
+            self.forward_sync(false);
+            self.view.focus();
+        }
+    }
+
     fn forward_sync(&mut self, quiet: bool) {
         let Some(pdf) = self.pdf.path().map(|p| p.to_path_buf()) else {
             return;

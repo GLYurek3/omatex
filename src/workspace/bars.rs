@@ -30,26 +30,56 @@ impl Workspace {
         let compile_here = !self.pdf_on_screen(layout);
         ui.horizontal(|ui| {
             // Labels when they fit beside the whole name, icons otherwise.
-            let name_w = ui.ctx().fonts_mut(|f| {
-                f.layout_no_wrap(
-                    self.project.meta.name.clone(),
-                    egui::TextStyle::Button.resolve(ui.style()),
-                    c.fg,
-                )
-                .size()
-                .x
-            });
-            let mut right_w = 560.0;
-            if layout.swap().is_some() {
-                right_w += 130.0;
-            }
-            if compile_here {
-                right_w += 230.0;
-            }
-            if sh.live.active() {
-                right_w += 90.0;
-            }
-            let compact = ui.available_width() < 130.0 + name_w.min(420.0) + right_w;
+            // Recompile keeps its label longest: it turns into an icon only
+            // when even the other icons leave too little room for it and a
+            // bit of the name.
+            let name_w = text_w(ui, &self.project.meta.name, egui::TextStyle::Body);
+            let peers = sh.live.peers.len().max(1);
+            let live_label = |compact: bool| {
+                if compact {
+                    "●".to_string()
+                } else {
+                    format!("● Live ({peers})")
+                }
+            };
+            let swap_label = |compact: bool, other: Layout| {
+                if compact {
+                    "⇄".to_string()
+                } else {
+                    format!("⇄ {}", other.label())
+                }
+            };
+            let others_w = |compact: bool| {
+                let pick = |full: &str, short: &str| button_w(ui, if compact { short } else { full });
+                let mut w = button_w(ui, "⚙")
+                    + pick("⇅ Share", "⇅")
+                    + pick("◫ Layout", "◫")
+                    + pick("🕓 History", "🕓")
+                    + separator_w(ui)
+                    + button_w(ui, &self.mode_label(compact))
+                    + pick("⏴ Projects", "⏴")
+                    + separator_w(ui);
+                if sh.live.active() {
+                    w += button_w(ui, &live_label(compact));
+                }
+                if let Some(other) = layout.swap() {
+                    w += button_w(ui, &swap_label(compact, other));
+                }
+                if compile_here {
+                    w += separator_w(ui);
+                }
+                w
+            };
+            let group_w = |compact: bool| {
+                if compile_here {
+                    self.compile_group_w(ui, compact)
+                } else {
+                    0.0
+                }
+            };
+            let room = ui.available_width();
+            let compact = others_w(false) + group_w(false) + name_w.min(420.0) > room;
+            let compile_compact = others_w(true) + group_w(false) + name_w.min(160.0) > room;
             let pick = |full: &'static str, short: &'static str| if compact { short } else { full };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("⚙").on_hover_text("Settings").clicked() {
@@ -130,14 +160,9 @@ impl Workspace {
                 .response
                 .on_hover_text("Work with others: change files and live sessions; save as a template");
                 if sh.live.active() {
-                    let n = sh.live.peers.len().max(1);
                     let waiting = !sh.live.knocks.is_empty();
-                    let text = RichText::new(if compact {
-                        "●".to_string()
-                    } else {
-                        format!("● Live ({n})")
-                    })
-                    .color(if waiting { c.warning } else { c.success });
+                    let text = RichText::new(live_label(compact))
+                        .color(if waiting { c.warning } else { c.success });
                     let tip = if waiting {
                         "Someone is asking to join"
                     } else {
@@ -169,23 +194,17 @@ impl Workspace {
                 .response
                 .on_hover_text(format!("Layout: {}", layout.label()));
                 // Editor only and PDF only swap with one click.
-                if let Some(other) = layout.swap() {
-                    let text = if compact {
-                        "⇄".to_string()
-                    } else {
-                        format!("⇄ {}", other.label())
-                    };
-                    if ui
-                        .button(text)
+                if let Some(other) = layout.swap()
+                    && ui
+                        .button(swap_label(compact, other))
                         .on_hover_text(format!(
                             "Switch to {} (:layout {})",
                             other.label(),
                             other.short()
                         ))
                         .clicked()
-                    {
-                        *want_layout = Some(other);
-                    }
+                {
+                    *want_layout = Some(other);
                 }
                 if ui
                     .selectable_label(
@@ -199,7 +218,7 @@ impl Workspace {
                 }
                 ui.separator();
                 if compile_here {
-                    self.compile_group(ui, sh, c, compact, true);
+                    self.compile_group(ui, sh, c, compile_compact, true);
                     ui.separator();
                 }
                 self.mode_menu(ui, sh, c, compact);
@@ -246,17 +265,12 @@ impl Workspace {
     /// Editing, Reviewing or Viewing, as Overleaf's switch.
     fn mode_menu(&mut self, ui: &mut egui::Ui, sh: &mut Shared, c: &Colors, compact: bool) {
         let mode = self.review.mode;
-        let (icon, color) = match mode {
-            crate::review::Mode::Editing => ("✏", c.fg),
-            crate::review::Mode::Reviewing => ("📝", c.success),
-            crate::review::Mode::Viewing => ("👁", c.warning),
+        let color = match mode {
+            crate::review::Mode::Editing => c.fg,
+            crate::review::Mode::Reviewing => c.success,
+            crate::review::Mode::Viewing => c.warning,
         };
-        let text = if compact {
-            format!("{icon} ⏷")
-        } else {
-            format!("{icon} {} ⏷", mode.label())
-        };
-        ui.menu_button(RichText::new(text).color(color), |ui| {
+        ui.menu_button(RichText::new(self.mode_label(compact)).color(color), |ui| {
             for m in crate::review::Mode::ALL {
                 let keys = match m {
                     crate::review::Mode::Reviewing => "  Ctrl+Shift+A",
@@ -289,6 +303,33 @@ impl Workspace {
         ));
     }
 
+    /// The review mode's menu button text: its icon, and its name unless
+    /// `compact`.
+    fn mode_label(&self, compact: bool) -> String {
+        let mode = self.review.mode;
+        let icon = match mode {
+            crate::review::Mode::Editing => "✏",
+            crate::review::Mode::Reviewing => "📝",
+            crate::review::Mode::Viewing => "👁",
+        };
+        if compact {
+            format!("{icon} ⏷")
+        } else {
+            format!("{icon} {} ⏷", mode.label())
+        }
+    }
+
+    /// How wide the compile group is, with the space after it.
+    pub(super) fn compile_group_w(&self, ui: &egui::Ui, compact: bool) -> f32 {
+        // Recompile and its menu are 1 apart, as one split button.
+        let gap = ui.spacing().item_spacing.x;
+        button_w(ui, &self.recompile_label(compact)) - gap
+            + 1.0
+            + button_w(ui, "⏷")
+            + button_w(ui, "🖹")
+            + button_w(ui, "⬇")
+    }
+
     /// Recompile, its menu, the logs and Download PDF: left to right, or
     /// right to left (`rtl`, in the top bar).
     pub(super) fn compile_group(
@@ -316,9 +357,10 @@ impl Workspace {
         }
     }
 
-    fn recompile_button(&mut self, ui: &mut egui::Ui, c: &Colors, compact: bool) {
-        let compiling = self.compile_rx.is_some();
-        let label = if compiling {
+    /// Recompile's text: "▶ Recompile", or how long it has been compiling;
+    /// only the icon when `compact`.
+    fn recompile_label(&self, compact: bool) -> String {
+        if self.compile_rx.is_some() {
             if compact {
                 "⟳".to_string()
             } else {
@@ -331,7 +373,11 @@ impl Workspace {
             "▶".to_string()
         } else {
             "▶ Recompile".to_string()
-        };
+        }
+    }
+
+    fn recompile_button(&mut self, ui: &mut egui::Ui, c: &Colors, compact: bool) {
+        let label = self.recompile_label(compact);
         let btn =
             egui::Button::new(RichText::new(label).color(c.on_accent).strong()).fill(c.accent);
         if ui
@@ -577,6 +623,28 @@ fn rail_button(
 }
 
 /// A count in a coloured pill on the top right corner of `at`.
+/// How wide `text` is in `style`'s font.
+pub(super) fn text_w(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER)
+            .size()
+            .x
+    })
+}
+
+/// How wide a button showing `text` is, with the space after it.
+pub(super) fn button_w(ui: &egui::Ui, text: &str) -> f32 {
+    text_w(ui, text, egui::TextStyle::Body)
+        + 2.0 * ui.spacing().button_padding.x
+        + ui.spacing().item_spacing.x
+}
+
+/// How wide a separator is (egui's own 6), with the space after it.
+pub(super) fn separator_w(ui: &egui::Ui) -> f32 {
+    6.0 + ui.spacing().item_spacing.x
+}
+
 fn paint_badge(ui: &egui::Ui, c: &Colors, at: egui::Rect, count: usize, color: Color32) {
     let text = if count > 99 {
         "99+".to_string()

@@ -678,10 +678,15 @@ impl PdfViewer {
         let pane = ui.max_rect();
         ui.interact(pane, key_id, Sense::focusable_noninteractive());
         // egui drops the focus of a widget that does not sense clicks when
-        // a click ends, so it is asked for again on the release.
-        let pressed_here = ui.input(|i| {
+        // a click ends, so it is asked for again on the release. Not for a
+        // click on something above the PDF (a menu, the Show in PDF arrow).
+        let press = ui.input(|i| {
             (i.pointer.any_pressed() || i.pointer.any_released())
-                && i.pointer.interact_pos().is_some_and(|p| pane.contains(p))
+                .then(|| i.pointer.interact_pos())
+                .flatten()
+        });
+        let pressed_here = press.is_some_and(|p| {
+            pane.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == ui.layer_id())
         });
         if pressed_here && self.keys_allowed {
             ui.memory_mut(|m| m.request_focus(key_id));
