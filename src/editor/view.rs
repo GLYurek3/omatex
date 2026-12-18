@@ -44,6 +44,10 @@ pub struct EditorView {
     dragging_scrollbar: bool,
     /// The horizontal scrollbar is being dragged.
     dragging_hbar: bool,
+    /// When the text last got a click. A double-click is the text's only
+    /// if it got the first click too: one on the project's name opens it,
+    /// and the second click of a double-click then lands here.
+    last_click: Option<f64>,
     /// Rows per screen, as of the last frame.
     pub view_rows: usize,
     /// Compile diagnostics by line: (is_error, message).
@@ -114,6 +118,9 @@ pub struct EditorOutput {
     pub effects: Vec<Effect>,
     pub edited: bool,
     pub focused: bool,
+    /// The text was double-clicked (its word is selected): the place to
+    /// show in the PDF.
+    pub double_clicked: bool,
 }
 
 impl EditorView {
@@ -130,6 +137,7 @@ impl EditorView {
             request_focus: true,
             dragging_scrollbar: false,
             dragging_hbar: false,
+            last_click: None,
             view_rows: 40,
             marks: Default::default(),
             menu_top: 0,
@@ -487,6 +495,7 @@ impl EditorView {
             effects: Vec::new(),
             edited: false,
             focused: false,
+            double_clicked: false,
         };
         // Turning Vim on or off changes the mode.
         vim.settle(buf);
@@ -501,6 +510,15 @@ impl EditorView {
         // focused widget as a click (`clicked()`), which here would move the
         // cursor to the mouse pointer on every space typed.
         let mouse_clicked = resp.clicked_by(egui::PointerButton::Primary);
+        let now = ui.input(|i| i.time);
+        let double_delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+        let double_clicked = resp.double_clicked()
+            && self
+                .last_click
+                .is_some_and(|t| now - t <= double_delay + 0.05);
+        if mouse_clicked {
+            self.last_click = Some(now);
+        }
         if mouse_clicked || resp.drag_started() || (active && (self.request_focus || nobody)) {
             ui.memory_mut(|m| m.request_focus(self.id));
         }
@@ -696,9 +714,10 @@ impl EditorView {
             && !blocked
             && let Some(p) = pointer.filter(|p| text_rect.contains(*p) || resp.dragged())
         {
-            if resp.double_clicked() {
+            if double_clicked {
                 let pos = pos_at(self, ui, buf, p);
                 vim.select_word_at(buf, pos);
+                out.double_clicked = true;
             } else if (mouse_clicked || resp.drag_started())
                 && !vim.opts.vim
                 && ui.input(|i| i.modifiers.shift)
@@ -2448,7 +2467,8 @@ mod plain_key_tests {
 #[cfg(test)]
 mod sideways_tests {
     //! With wrapping off, long lines scroll sideways: with the cursor, the
-    //! wheel and the scrollbar, and clicks land on the text shown.
+    //! wheel and the scrollbar, and clicks land on the text shown. Also what
+    //! a double-click reports (the workspace then shows it in the PDF).
     use super::*;
     use crate::theme::Palette;
 
@@ -2459,6 +2479,11 @@ mod sideways_tests {
         buf: Buffer,
         colors: Colors,
         time: f64,
+        /// The last frame reported a double-click.
+        double_clicked: bool,
+        /// Draw something else in the editor's place, as the projects
+        /// list is before a project opens.
+        hidden: bool,
     }
 
     const W: f32 = 900.0;
@@ -2476,6 +2501,8 @@ mod sideways_tests {
                 buf: Buffer::from_str(text),
                 colors: Colors::from_palette(&Palette::fallback()),
                 time: 0.0,
+                double_clicked: false,
+                hidden: false,
             };
             for _ in 0..3 {
                 rig.frame(vec![]);
@@ -2493,10 +2520,18 @@ mod sideways_tests {
                 ..Default::default()
             };
             let (view, vim, buf, c) = (&mut self.view, &mut self.vim, &mut self.buf, &self.colors);
+            let mut dbl = false;
+            let hidden = self.hidden;
             let mut out = self.ctx.run_ui(input, |ui| {
-                view.show(ui, buf, vim, c, 14.0, true);
+                if hidden {
+                    let r = ui.max_rect();
+                    ui.interact(r, ui.scope_id().with("something else"), Sense::click());
+                } else {
+                    dbl = view.show(ui, buf, vim, c, 14.0, true).double_clicked;
+                }
             });
             out.textures_delta.clear();
+            self.double_clicked = dbl;
         }
 
         fn keys(&mut self, s: &str) {
@@ -2655,5 +2690,83 @@ mod sideways_tests {
         rig.vim.opts.wrap = true;
         rig.frame(vec![]);
         assert_eq!(rig.view.scroll_x, 0.0);
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_and_says_so() {
+        let mut rig = Rig::new("alpha beta gamma\nsecond line\n", true);
+        let cw = rig.char_w();
+        // Where "beta" (columns 7 to 10) is drawn: a click near the left of
+        // the text tells which column is there; the font is monospaced.
+        rig.click(rig.on_first_line(80.0));
+        let k = rig.vim.cursor.col as f32;
+        let x = 80.0 + (8.0 - k) * cw;
+        rig.click(rig.on_first_line(x));
+        assert!(
+            (7..=10).contains(&rig.vim.cursor.col),
+            "aimed at \"beta\", got column {}",
+            rig.vim.cursor.col
+        );
+        assert!(!rig.double_clicked, "a single click is not a double-click");
+        let p = rig.on_first_line(x);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        // Wait past the last click, then two quick ones.
+        for _ in 0..40 {
+            rig.frame(vec![]);
+        }
+        rig.frame(vec![press(true)]);
+        rig.frame(vec![press(false)]);
+        rig.frame(vec![press(true)]);
+        let reported = rig.double_clicked;
+        rig.frame(vec![press(false)]);
+        let reported = reported || rig.double_clicked;
+        assert!(reported, "the double-click was reported");
+        assert_eq!(rig.vim.mode(), Mode::Visual, "the word is selected");
+        let sel = rig.vim.selection().expect("a selection");
+        assert_eq!((sel.start, sel.end), (Pos::new(0, 6), Pos::new(0, 9)));
+        rig.frame(vec![]);
+        assert!(!rig.double_clicked, "reported once");
+    }
+
+    #[test]
+    fn a_double_click_whose_first_click_went_elsewhere_is_a_click() {
+        // A click on a project's name opens it; the second click of a
+        // double-click there then lands on the text.
+        let mut rig = Rig::new("alpha beta gamma\n", true);
+        let x = 80.0
+            + (8.0 - {
+                rig.click(rig.on_first_line(80.0));
+                rig.vim.cursor.col as f32
+            }) * rig.char_w();
+        for _ in 0..40 {
+            rig.frame(vec![]);
+        }
+        let p = rig.on_first_line(x);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: p,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        rig.hidden = true;
+        rig.frame(vec![egui::Event::PointerMoved(p)]);
+        rig.frame(vec![press(true)]);
+        rig.frame(vec![press(false)]);
+        rig.hidden = false;
+        rig.frame(vec![]);
+        rig.frame(vec![press(true)]);
+        rig.frame(vec![press(false)]);
+        assert!(!rig.double_clicked, "not reported as a double-click");
+        assert_ne!(rig.vim.mode(), Mode::Visual, "no word selected");
+        assert!(
+            (7..=10).contains(&rig.vim.cursor.col),
+            "the click put the cursor in \"beta\": column {}",
+            rig.vim.cursor.col
+        );
     }
 }

@@ -69,12 +69,12 @@ The window is laid out as in Overleaf:
 
 - **The top bar** is about the project as a whole: **⏴ Projects**, the project's name (click it to rename), the review mode, **🕓 History**, **◫ Layout**, the live session, **⇅ Share** and **⚙** Settings. In a narrow window its buttons shrink to icons, so the name keeps its room.
 - **The rail** on the left edge opens the panels: **🗀** files and the file outline, **💬** review, **💭** chat and **📖** references. The review and chat buttons show a count: changes and comments to look at, and messages you have not read.
-- **Compiling** sits above the PDF: **▶ Recompile**, its **⏷** menu and **≡ Logs**, next to **Show in PDF**. When no PDF is on screen (Editor only, the PDF in its own window, or History in its place) they move to the top bar.
+- **Compiling** sits above the PDF: **▶ Recompile**, its **⏷** menu, the **🖹** logs and **⬇** Download PDF, next to **Show in PDF**. The icons say what they are when you hover them. When no PDF is on screen (Editor only, the PDF in its own window, or History in its place) they move to the top bar.
 
 | | |
 |---|---|
 | Where you left off | Opening a project returns to the file you had open, with the cursor where it was, and every other file you had opened keeps its own position. This stops once the project was last open 90 days ago or more (about 3 months); change the limit, or turn it off, in Settings → **Projects**. |
-| Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or **▶ Recompile** above the PDF. The **⏷** menu next to it has auto compile, a clean rebuild, stop, the engine and the main-document setting. **≡ Logs** beside them shows the errors and warnings (it shows their counts when there are any). |
+| Recompile | Happens automatically 1.5 s after you stop typing. Also `Ctrl+Enter`, `Ctrl+S` (save and compile), `:make`, or **▶ Recompile** above the PDF. The **⏷** menu next to it has auto compile, a clean rebuild, stop, the engine and the main-document setting. **🖹** beside them shows the logs: the errors and warnings, and the raw log. A badge on it counts the errors (red), or the warnings when there are no errors. |
 | Compiler | pdfLaTeX, XeLaTeX or LuaLaTeX per project (pick it in the ⏷ menu next to **Recompile**), through `latexmk` (bibtex/biber are handled for you). |
 | Errors | The ✖/⚠ counter opens the log. Click an entry to jump to the line. Lines with problems are marked in the editor gutter; hover the marker for the message. |
 | Layout | The **◫ Layout** menu, or `:layout split`, `:layout editor`, `:layout pdf`, `:layout window`. **Split view** puts the editor and PDF side by side. **Editor only** hides the PDF. **PDF only** hides the file tree and editor; double-click the PDF to jump to the code in split view. In **Editor only** and **PDF only** a **⇄ PDF only** / **⇄ Editor only** button in the top bar swaps between the two in one click. **PDF in a separate window** gives the PDF its own window (for a second monitor), with **Recompile**, **Show in PDF** and **Dock**; closing that window docks the PDF again. The choice is remembered. |
@@ -83,7 +83,7 @@ The window is laid out as in Overleaf:
 | Breaking lines while typing | Turn on **Break lines while typing** in Settings → **Editor** and set the **Line width** (80 characters by default; a faint guide marks it). When typing in insert mode goes past it, the line breaks at the last space that fits, and the word you are typing comes down with the cursor, along with anything after it on the line. The new line keeps the indentation, and a `%` comment goes on as a comment (`\%` is not a comment). A word longer than the line goes on a line of its own. `u` undoes the breaks together with the typing. `:set tw=N` changes the width until you leave the project, and `:set tw=0` turns it off. |
 | Word count | Turn on **Show word count, headers and math** in Settings → **Editor**. The status line then shows, after the file name, the document's words, headers (`\section`, `\chapter`...), inline math (`$...$`, `\(...\)`) and display math (`\[...\]`, `equation`, `align`...), like Overleaf's word count. It counts the whole document: the main file and the files it pulls in with `\input`, `\include`, `\subfile` or `\import`, as they are in the editor, saved or not. Only the body counts, not the preamble; commands, comments, math, code, labels, citations and file names are not words. Hover over the counters for words in text, headers and captions separately. |
 | PDF → code | Double-click in the PDF. |
-| Code → PDF | **Show in PDF**. |
+| Code → PDF | Double-click in the editor (it also selects the word), or **Show in PDF**. Double-clicking needs the PDF on screen: beside the editor or in its own window. |
 | PDF zoom and pan | `Ctrl+scroll`, or **Fit** / **-** / **+**. Hold the middle mouse button and drag to move the page around. |
 | PDF keys | Click the PDF to give it the keyboard (a thin line shows it has it); `Esc` or a click in the editor gives it back. In **PDF only** and in its own window it always has the keyboard. With Vim keys: `j`/`k` scroll, `h`/`l` move sideways, `Ctrl-d`/`Ctrl-u` half a screen, `Ctrl-f`/`Ctrl-b` and `Space`/`Shift+Space` a screen, `J`/`K` next and previous page, `gg`/`G` first and last page, `12G` (or `12gg`) page 12, `+`/`-` zoom, `=` fit width. Counts work (`3j`). Without Vim keys: arrows, `Page Up`/`Page Down`, `Space`/`Shift+Space`, `Home`/`End` for the first and last page, and `+`/`-`/`=` for zoom. |
 | Format | `Ctrl+Shift+F`, `:Format`, or **Format document** in the ⏷ menu next to **Recompile**. Settings can also format on every save. See [Formatter](#formatter). |
@@ -91,10 +91,10 @@ The window is laid out as in Overleaf:
 | Mode | The **✏ Editing ⏷** menu in the top bar switches between Editing, Reviewing (track changes) and Viewing, as in Overleaf. See [Reviewing](#reviewing). |
 | Review | **💬** on the rail, `Ctrl+J` (without Vim keys) or `:review` opens the review panel beside the editor: tracked changes and comments, each next to its text. See [Reviewing](#reviewing). |
 | Chat | **💭** on the rail or `:chat` opens the chat on the right, for talking with the others in a live session. See [Chat](#chat). |
-| Files | **+ File**, **+ Folder**, **Upload**, or drag files onto the window. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
+| Files | The icons above the file tree: new file, new folder and upload (hover one to see where it puts things), or drag files onto the window. The file tree can be made quite narrow; long names are shortened to fit. Right-click a file to rename, move, delete or set the main document. Renaming to a path such as `figures/plot.png` moves the file. |
 | History | **🕓 History** in the top bar (or a click on the last version's stamp in the status line) shows the versions in the PDF's place, by day, with their branches and tags. **✔ Commit now…** records your work as a version with a name you choose. **All** lists every version; **Named** leaves out the ones OmaTeX recorded on its own (auto-commits and snapshots). Select a version to see who made it, when, and whether it is signed, then the files it changed with how many lines each gained and lost; pick a file to read just its changes, or **All files**. **↺ Restore** brings the version back and **⬇ Download** saves it as a zip; **⋯** tags it or starts a branch there. A restore never loses anything: the current state is committed first. |
 | Branches and tags | The **🔀 branch ⏷** menu at the top of History switches branches and makes new ones; **Branches & tags…** in it merges, renames and deletes them and manages tags. See [Branches, tags and signing](#branches-tags-and-signing). |
-| Download | In the **⇅ Share** menu: the project zip, the PDF, or "Save as template". Files go to `~/Downloads`. |
+| Download | The PDF: **⬇** next to the logs icon. The source as a zip: **📦** on the project's row on the home screen, or right-click the project there. Any older version: **⬇ Download** in History. Files go to `~/Downloads`. |
 
 Everything is saved automatically (700 ms after the last edit) and committed when you leave a project or close the window.
 
@@ -146,7 +146,7 @@ With **Vim key bindings** off, the editor has no modes: it is always ready for t
 | `Ctrl+Z`, `Ctrl+Y` (or `Ctrl+Shift+Z`) | Undo and redo, a word at a time. |
 | `Ctrl+F`, `F3`, `Shift+F3` | Find, next match, previous match. `Enter` jumps to the match; `Esc` closes the find box. |
 | `Tab` / `Shift+Tab` | On a selection of several lines: indent or outdent them. Otherwise completion, [tab macros](#tab-macros) and indentation work as in insert mode. |
-| Mouse | Click to place the cursor, drag or `Shift+click` to select, double-click to select a word. |
+| Mouse | Click to place the cursor, drag or `Shift+click` to select, double-click to select a word (and show it in the PDF). |
 
 Completion, closing brackets, tab macros, breaking lines while typing and spell checking all work the same. `Ctrl+S` saves and compiles.
 

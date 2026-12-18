@@ -56,16 +56,6 @@ impl Workspace {
                     *sh.show_settings = !*sh.show_settings;
                 }
                 ui.menu_button(pick("⇅ Share", "⇅"), |ui| {
-                        ui.label(RichText::new("Download").small().color(c.dim));
-                        if ui.button("Source (.zip)").clicked() {
-                            self.export_zip(sh);
-                            ui.close();
-                        }
-                        if ui.button("PDF").clicked() {
-                            self.export_pdf(sh);
-                            ui.close();
-                        }
-                        ui.separator();
                         ui.label(RichText::new("Work with others").small().color(c.dim));
                         if ui
                             .button("Send changes as a file…")
@@ -138,7 +128,7 @@ impl Workspace {
                         }
                 })
                 .response
-                .on_hover_text("Download the source or the PDF, work with others");
+                .on_hover_text("Work with others: change files and live sessions; save as a template");
                 if sh.live.active() {
                     let n = sh.live.peers.len().max(1);
                     let waiting = !sh.live.knocks.is_empty();
@@ -299,8 +289,8 @@ impl Workspace {
         ));
     }
 
-    /// Recompile, its menu and the log: left to right, or right to left
-    /// (`rtl`, in the top bar).
+    /// Recompile, its menu, the logs and Download PDF: left to right, or
+    /// right to left (`rtl`, in the top bar).
     pub(super) fn compile_group(
         &mut self,
         ui: &mut egui::Ui,
@@ -312,7 +302,8 @@ impl Workspace {
         // The menu sits right next to the button, as one split button.
         let gap = ui.spacing().item_spacing.x;
         if rtl {
-            self.log_button(ui, c, compact);
+            self.download_pdf_button(ui, sh);
+            self.log_button(ui, c);
             self.compile_menu(ui, sh, c);
             ui.add_space(1.0 - gap);
             self.recompile_button(ui, c, compact);
@@ -320,7 +311,8 @@ impl Workspace {
             self.recompile_button(ui, c, compact);
             ui.add_space(1.0 - gap);
             self.compile_menu(ui, sh, c);
-            self.log_button(ui, c, compact);
+            self.log_button(ui, c);
+            self.download_pdf_button(ui, sh);
         }
     }
 
@@ -427,27 +419,49 @@ impl Workspace {
             ));
     }
 
-    fn log_button(&mut self, ui: &mut egui::Ui, c: &Colors, compact: bool) {
+    /// The logs, as an icon (as in Overleaf): a badge counts the errors,
+    /// or the warnings when there are no errors.
+    fn log_button(&mut self, ui: &mut egui::Ui, c: &Colors) {
         let (errs, warns) = self
             .last_result
             .as_ref()
             .map(|r| (r.count(Level::Error), r.count(Level::Warning)))
             .unwrap_or((0, 0));
-        let text = if errs > 0 {
-            RichText::new(format!("✖ {errs}  ⚠ {warns}")).color(c.error)
-        } else if warns > 0 {
-            RichText::new(format!("⚠ {warns}")).color(c.warning)
-        } else if compact {
-            RichText::new("≡").color(c.fg)
-        } else {
-            RichText::new("≡ Logs").color(c.fg)
+        let plural = |n: usize, one: &str| {
+            if n == 1 {
+                format!("1 {one}")
+            } else {
+                format!("{n} {one}s")
+            }
         };
-        if ui
-            .selectable_label(self.show_log, text)
-            .on_hover_text("Errors, warnings and the raw log")
-            .clicked()
-        {
+        let tip = match (errs, warns) {
+            (0, 0) => "Logs: errors, warnings and the raw log".to_string(),
+            (0, w) => format!("Logs: {}", plural(w, "warning")),
+            (e, 0) => format!("Logs: {}", plural(e, "error")),
+            (e, w) => format!("Logs: {}, {}", plural(e, "error"), plural(w, "warning")),
+        };
+        let r = ui
+            .add(egui::Button::new(RichText::new("🖹").color(c.fg)).selected(self.show_log))
+            .on_hover_text(tip);
+        if errs > 0 {
+            paint_badge(ui, c, r.rect, errs, c.error);
+        } else if warns > 0 {
+            paint_badge(ui, c, r.rect, warns, c.warning);
+        }
+        if r.clicked() {
             self.show_log = !self.show_log;
+        }
+    }
+
+    /// Download PDF, as an icon beside the logs.
+    fn download_pdf_button(&mut self, ui: &mut egui::Ui, sh: &mut Shared) {
+        let has_pdf = self.project.pdf_path().exists();
+        let r = ui
+            .add_enabled(has_pdf, egui::Button::new("⬇"))
+            .on_hover_text("Download PDF (into Downloads)")
+            .on_disabled_hover_text("Download PDF: there is no PDF yet. Compile first.");
+        if r.clicked() {
+            self.export_pdf(sh);
         }
     }
 
@@ -557,21 +571,26 @@ fn rail_button(
         )
         .on_hover_text(tip);
     if count > 0 {
-        let text = if count > 99 {
-            "99+".to_string()
-        } else {
-            count.to_string()
-        };
-        let font = egui::FontId::proportional(9.0);
-        let galley = ui.painter().layout_no_wrap(text, font, c.on_accent);
-        let w = (galley.size().x + 6.0).max(14.0);
-        let rect = egui::Rect::from_min_size(
-            egui::pos2(r.rect.right() - w + 4.0, r.rect.top() - 3.0),
-            egui::vec2(w, 14.0),
-        );
-        ui.painter().rect_filled(rect, 7.0, badge);
-        ui.painter()
-            .galley(rect.center() - galley.size() / 2.0, galley, c.on_accent);
+        paint_badge(ui, c, r.rect, count, badge);
     }
     r
+}
+
+/// A count in a coloured pill on the top right corner of `at`.
+fn paint_badge(ui: &egui::Ui, c: &Colors, at: egui::Rect, count: usize, color: Color32) {
+    let text = if count > 99 {
+        "99+".to_string()
+    } else {
+        count.to_string()
+    };
+    let font = egui::FontId::proportional(9.0);
+    let galley = ui.painter().layout_no_wrap(text, font, c.on_accent);
+    let w = (galley.size().x + 6.0).max(14.0);
+    let rect = egui::Rect::from_min_size(
+        egui::pos2(at.right() - w + 4.0, at.top() - 3.0),
+        egui::vec2(w, 14.0),
+    );
+    ui.painter().rect_filled(rect, 7.0, color);
+    ui.painter()
+        .galley(rect.center() - galley.size() / 2.0, galley, c.on_accent);
 }

@@ -311,6 +311,31 @@ fn all_files(nodes: &[Node], out: &mut Vec<PathBuf>) {
     }
 }
 
+/// A file tree tool: an icon button `w` wide with a tooltip, and a small "+"
+/// by the icon for the ones that make something new (as in Overleaf).
+fn tree_tool(
+    ui: &mut egui::Ui,
+    c: &Colors,
+    w: f32,
+    icon: &str,
+    plus: bool,
+    tip: &str,
+) -> egui::Response {
+    let r = ui
+        .add(egui::Button::new(RichText::new(icon).size(15.0)).min_size(egui::vec2(w, 22.0)))
+        .on_hover_text(tip);
+    if plus {
+        ui.painter().text(
+            r.rect.center() + egui::vec2(9.0, -5.0),
+            egui::Align2::CENTER_CENTER,
+            "+",
+            egui::FontId::monospace(11.0),
+            c.accent,
+        );
+    }
+    r
+}
+
 fn file_icon(name: &str, is_dir: bool, open: bool) -> &'static str {
     if is_dir {
         return if open { "🗁" } else { "🗀" };
@@ -1246,35 +1271,6 @@ impl Workspace {
 
     // ------------------------------------------------------------------ export
 
-    fn export_zip(&self, sh: &mut Shared) {
-        let p = self.project.clone();
-        let tx = sh.jobs.clone();
-        std::thread::spawn(move || {
-            let dir = crate::config::downloads_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let out = util::unique_path(&dir, &p.meta.name, "zip");
-            match crate::project::zip_project(&p, &out) {
-                Ok(()) => {
-                    let _ = tx.send(JobMsg::Toast(
-                        format!(
-                            "Saved {}",
-                            out.file_name().unwrap_or_default().to_string_lossy()
-                        ),
-                        ToastKind::Success,
-                        Some(out),
-                    ));
-                }
-                Err(e) => {
-                    let _ = tx.send(JobMsg::Toast(
-                        format!("Download failed: {e}"),
-                        ToastKind::Error,
-                        None,
-                    ));
-                }
-            }
-        });
-    }
-
     fn export_pdf(&self, sh: &mut Shared) {
         let src = self.project.pdf_path();
         if !src.exists() {
@@ -1728,7 +1724,7 @@ impl Workspace {
             egui::Panel::left("ws-tree")
                 .resizable(true)
                 .default_size(220.0)
-                .min_size(140.0)
+                .min_size(100.0)
                 .frame(
                     egui::Frame::new()
                         .fill(c.panel)
@@ -1847,6 +1843,7 @@ impl Workspace {
             let cur = self.current.clone();
             let mut effects = Vec::new();
             let mut edited = false;
+            let mut double_clicked = false;
             self.vim.can_format = cur.as_deref().is_some_and(is_tex_source);
         self.vim.spell_file = cur.as_deref().is_some_and(is_prose_source);
             self.vim.comment = cur.as_deref().and_then(comment_marker).map(String::from);
@@ -1884,6 +1881,7 @@ impl Workspace {
                     let out = self.view.show(ui, buf, &mut self.vim, &c, font, active);
                     effects = out.effects;
                     edited = out.edited;
+                    double_clicked = out.double_clicked;
                 }
                 Some(Doc::Image { tex, size }) => {
                     let avail = ui.available_size();
@@ -1937,6 +1935,12 @@ impl Workspace {
                 if sh.settings.auto_compile {
                     self.compile_due = Some(Instant::now() + Duration::from_millis(1500));
                 }
+            }
+            // Double-clicking the text shows it in the PDF, as Show in PDF
+            // does, when the PDF is on screen (beside the editor or in its own
+            // window). Quietly: a word is selected either way.
+            if double_clicked && (layout == Layout::PdfWindow || self.pdf_on_screen(layout)) {
+                self.forward_sync(true);
             }
             for e in effects {
                 match e {
@@ -2493,7 +2497,8 @@ impl Workspace {
                             .color(c.fg),
                     )
                     .fill(Color32::TRANSPARENT)
-                    .stroke(egui::Stroke::NONE),
+                    .stroke(egui::Stroke::NONE)
+                    .wrap_mode(egui::TextWrapMode::Truncate),
                 )
                 .on_hover_text(
                     "The sections of the open file. Click one to go to it.\n\
@@ -2546,34 +2551,39 @@ impl Workspace {
     }
 
     fn tree_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, sh: &mut Shared, c: &Colors) {
+        let target = if self.selected_dir.as_os_str().is_empty() {
+            "/".to_string()
+        } else {
+            format!("{}/", self.selected_dir.display())
+        };
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if ui
-                .small_button("+ File")
-                .on_hover_text("New file")
-                .clicked()
-            {
+            // The three share the width of the panel.
+            let gap = ui.spacing().item_spacing.x;
+            let w = ((ui.available_width() - 2.0 * gap) / 3.0).floor().max(28.0);
+            if tree_tool(ui, c, w, "🗋", true, &format!("New file in {target}")).clicked() {
                 self.modal = Some(Modal::NewEntry {
                     dir: self.selected_dir.clone(),
                     name: String::new(),
                     folder: false,
                 });
             }
-            if ui
-                .small_button("+ Folder")
-                .on_hover_text("New folder")
-                .clicked()
-            {
+            if tree_tool(ui, c, w, "🗀", true, &format!("New folder in {target}")).clicked() {
                 self.modal = Some(Modal::NewEntry {
                     dir: self.selected_dir.clone(),
                     name: String::new(),
                     folder: true,
                 });
             }
-            if ui
-                .small_button("⬆ Upload")
-                .on_hover_text("Add files (or drop them onto the window)")
-                .clicked()
+            if tree_tool(
+                ui,
+                c,
+                w,
+                "⬆",
+                false,
+                &format!("Upload files into {target}\n(or drop them onto the window)"),
+            )
+            .clicked()
                 && self.upload_rx.is_none()
             {
                 let (tx, rx) = channel();
@@ -2615,15 +2625,13 @@ impl Workspace {
                 self.upload_rx = Some(rx);
             }
         });
-        let target = if self.selected_dir.as_os_str().is_empty() {
-            "/".to_string()
-        } else {
-            format!("{}/", self.selected_dir.display())
-        };
-        ui.label(
-            RichText::new(format!("New files go into {target}"))
-                .small()
-                .color(c.faint),
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!("New files go into {target}"))
+                    .small()
+                    .color(c.faint),
+            )
+            .truncate(),
         );
         ui.separator();
         let tree = self.tree.clone();
@@ -2824,8 +2832,8 @@ impl Workspace {
                 if detached && ui.button(if compact { "⇤" } else { "⇤ Dock" }).on_hover_text("Put the PDF back beside the editor and close this window").clicked() {
                     want = Some(Layout::Split);
                 }
-                if ui.button(if compact { "⇥" } else { "⇥ Show in PDF" }).on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-click the PDF to jump back to the code.").clicked() {
-                    self.forward_sync();
+                if ui.button(if compact { "⇥" } else { "⇥ Show in PDF" }).on_hover_text("Show the editor cursor's position in the PDF (SyncTeX).\nDouble-clicking the text does it too, and double-clicking the PDF jumps back to the code.").clicked() {
+                    self.forward_sync(false);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("+").on_hover_text("Zoom in (Ctrl+scroll)").clicked() {
@@ -2910,7 +2918,9 @@ impl Workspace {
         want
     }
 
-    fn forward_sync(&mut self) {
+    /// Show the cursor's line in the PDF. `quiet`: say nothing when that
+    /// line has no place in the PDF (a double-click in the preamble).
+    fn forward_sync(&mut self, quiet: bool) {
         let Some(pdf) = self.pdf.path().map(|p| p.to_path_buf()) else {
             return;
         };
@@ -2926,8 +2936,10 @@ impl Workspace {
                 return;
             }
         }
-        self.vim
-            .set_message("No PDF position for this line (compile first?)", true);
+        if !quiet {
+            self.vim
+                .set_message("No PDF position for this line (compile first?)", true);
+        }
     }
 
     /// The "Branches & tags" window.
